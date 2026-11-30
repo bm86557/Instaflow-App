@@ -640,6 +640,7 @@ async function processComment(instagramUserId: string, commentData: any) {
 
         await db.collection('replyHistory').add({
           userId: userId,
+          instagramUserId: instagramUserId,
           ruleId: matchedRule.ruleId,
           instagramMediaId: mediaId,
           instagramCommentId: commentId,
@@ -2901,6 +2902,781 @@ app.get('/api/cron/tick', async (req, res) => {
   }
 
   res.json(summary);
+});
+
+// ============================================================================
+// NOTIFICATIONS / ACTIVITY LOG ROUTES (inlined from routes/notifications.routes.ts)
+// ============================================================================
+
+function notifToIso(val: any): string {
+  if (!val) return new Date(0).toISOString();
+  if (typeof val === 'string') {
+    const parsed = new Date(val);
+    return Number.isNaN(parsed.getTime()) ? new Date(0).toISOString() : parsed.toISOString();
+  }
+  if (typeof val?.toDate === 'function') return val.toDate().toISOString();
+  if (typeof val?._seconds === 'number') return new Date(val._seconds * 1000).toISOString();
+  if (val instanceof Date) return val.toISOString();
+  return new Date(0).toISOString();
+}
+
+function notifTruncate(text: string, maxLen = 90): string {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1)}…`;
+}
+
+app.get('/api/notifications', verifyFirebaseToken, async (req: any, res) => {
+  const firebaseUid = req.firebaseUid;
+  const rawLimit = Number(req.query.limit);
+  const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.floor(rawLimit), 10), 100) : 60;
+
+  try {
+    const userData = await getUserData(firebaseUid);
+    if (!userData || !userData.instagramUserId) {
+      return res.status(400).json({ error: 'Instagram account not connected' });
+    }
+
+    const currentIgId = String(userData.instagramUserId);
+    const username = userData.instagramUsername || '';
+    const authProvider = userData.instagramAuthProvider === 'instagram' ? 'instagram' : 'facebook';
+
+    const [
+      replySnap,
+      commentsSnap,
+      scheduledSnap,
+      rulesSnap,
+      snapshotsSnap,
+      stateDoc
+    ] = await Promise.all([
+      db.collection('replyHistory').where('userId', '==', firebaseUid).get(),
+      db.collection('instagramComments').where('userId', '==', firebaseUid).get(),
+      db.collection('scheduledPosts').where('userId', '==', firebaseUid).get(),
+      db.collection('automationRules').where('userId', '==', firebaseUid).get(),
+      db.collection('users').doc(firebaseUid).collection('analyticsSnapshots')
+        .where('instagramUserId', '==', currentIgId)
+        .get(),
+      db.collection('users').doc(firebaseUid).collection('notificationState').doc(currentIgId).get()
+    ]);
+
+    const stateData = stateDoc.exists ? stateDoc.data() || {} : {};
+    const lastReadMs = stateData.lastReadAt ? new Date(notifToIso(stateData.lastReadAt)).getTime() : 0;
+    const readIdsSet = new Set<string>(Array.isArray(stateData.readIds) ? stateData.readIds : []);
+
+    const isUnread = (id: string, isoTimestamp: string): boolean => {
+      if (readIdsSet.has(id)) return false;
+      const itemMs = new Date(isoTimestamp).getTime();
+      if (!Number.isFinite(itemMs) || itemMs <= 0) return false;
+      return itemMs > lastReadMs;
+    };
+
+    const items: any[] = [];
+    const repliedCommentIds = new Set<string>();
+
+    // 1. Auto-Reply History
+    for (const doc of replySnap.docs) {
+      const d = doc.data();
+      if (String(d.instagramUserId || '') !== currentIgId) continue;
+
+      const ts = notifToIso(d.sentAt || d.createdAt);
+      const id = `reply_${doc.id}`;
+      const commenter = d.originalCommenter ? `@${String(d.originalCommenter).replace(/^@/, '')}` : null;
+      const isDm = d.channel === 'DM';
+      if (d.instagramCommentId) repliedCommentIds.add(String(d.instagramCommentId));
+
+      if (d.status === 'sent') {
+        const replyPreview = notifTruncate(d.dmMessage || d.replyMessage || '', 75);
+        items.push({
+          id,
+          category: 'auto_reply',
+          title: isDm ? 'DM Auto-Reply Sent' : 'Intelligent Auto-Reply',
+          detail: isDm
+            ? `Sent DM "${replyPreview}" triggered by "${d.triggerKeyword || 'rule'}"`
+            : `Replied "${replyPreview}"${commenter ? ` to ${commenter}` : ''}${d.dmStatus === 'sent' ? ' + Private DM sent' : ''}`,
+          actor: commenter,
+          timestamp: ts,
+          unread: isUnread(id, ts),
+          meta: { status: 'sent', keyword: d.triggerKeyword || undefined, channel: isDm ? 'DM' : 'COMMENT' }
+        });
+      } else if (d.status === 'rate_limited') {
+        items.push({
+          id,
+          category: 'alert',
+          title: 'Daily Auto-Reply Limit Reached',
+          detail: `Rule "${d.triggerKeyword || 'automation'}" hit its daily cap${commenter ? ` on ${commenter}'s comment` : ''}.`,
+          actor: commenter,
+          timestamp: ts,
+          unread: isUnread(id, ts),
+          meta: { status: 'rate_limited', keyword: d.triggerKeyword || undefined }
+        });
+      } else if (d.status === 'failed') {
+        items.push({
+          id,
+          category: 'alert',
+          title: isDm ? 'DM Auto-Reply Failed' : 'Auto-Reply Failed',
+          detail: notifTruncate(d.errorMessage || `Failed to reply to ${commenter || 'user'} for "${d.triggerKeyword || 'rule'}".`, 120),
+          actor: commenter,
+          timestamp: ts,
+          unread: isUnread(id, ts),
+          meta: { status: 'failed', keyword: d.triggerKeyword || undefined }
+        });
+      }
+    }
+
+    // 2. Incoming Instagram Comments
+    for (const doc of commentsSnap.docs) {
+      const c = doc.data();
+      if (String(c.instagramUserId || '') !== currentIgId) continue;
+
+      const ts = notifToIso(c.commentedAt || c.updatedAt || c.createdAt);
+      const id = `comment_${doc.id}`;
+      const commenter = c.commenterUsername ? `@${String(c.commenterUsername).replace(/^@/, '')}` : '@instagram_user';
+      const commentPreview = notifTruncate(c.text || '', 90);
+      const handledByAutoReply = c.commentId && repliedCommentIds.has(String(c.commentId));
+
+      items.push({
+        id,
+        category: 'comment',
+        title: handledByAutoReply ? 'Comment Received & Handled' : 'New Comment Received',
+        detail: `${commenter} commented: "${commentPreview || '(empty comment)'}"`,
+        actor: commenter,
+        timestamp: ts,
+        unread: isUnread(id, ts),
+        meta: { status: handledByAutoReply ? 'replied' : 'received' }
+      });
+    }
+
+    // 3. Scheduled & Published Posts
+    for (const doc of scheduledSnap.docs) {
+      const p = doc.data();
+      if (String(p.instagramUserId || '') !== currentIgId) continue;
+
+      const mediaType = String(p.mediaType || 'IMAGE');
+      const captionPreview = notifTruncate(p.caption || (mediaType === 'STORIES' ? 'Instagram Story' : 'Untitled Post'), 70);
+      const status = String(p.status || 'scheduled');
+      const ts = notifToIso(
+        status === 'published'
+          ? (p.publishedAt || p.updatedAt || p.createdAt)
+          : (p.updatedAt || p.createdAt || p.scheduledAt)
+      );
+      const id = `post_${doc.id}_${status}`;
+
+      if (status === 'published') {
+        items.push({
+          id,
+          category: 'scheduler',
+          title: `Post Published (${mediaType})`,
+          detail: `Published "${captionPreview}" to @${username || 'your account'}.`,
+          actor: username ? `@${username}` : null,
+          timestamp: ts,
+          unread: isUnread(id, ts),
+          meta: { status: 'published', mediaType }
+        });
+      } else if (status === 'failed') {
+        items.push({
+          id,
+          category: 'alert',
+          title: `Scheduled ${mediaType} Failed`,
+          detail: notifTruncate(p.errorMessage || `Could not publish "${captionPreview}".`, 120),
+          actor: username ? `@${username}` : null,
+          timestamp: ts,
+          unread: isUnread(id, ts),
+          meta: { status: 'failed', mediaType }
+        });
+      } else if (status === 'scheduled') {
+        const scheduledDate = p.scheduledAt ? new Date(notifToIso(p.scheduledAt)).toLocaleString('en-US', {
+          month: 'short',
+          day: 'numeric',
+          hour: 'numeric',
+          minute: '2-digit'
+        }) : 'upcoming';
+        items.push({
+          id,
+          category: 'scheduler',
+          title: `Post Scheduled (${mediaType})`,
+          detail: `"${captionPreview}" queued for ${scheduledDate}.`,
+          actor: username ? `@${username}` : null,
+          timestamp: ts,
+          unread: isUnread(id, ts),
+          meta: { status: 'scheduled', mediaType }
+        });
+      }
+    }
+
+    // 4. Automation Rules Activity
+    for (const doc of rulesSnap.docs) {
+      const r = doc.data();
+      if (String(r.instagramUserId || '') !== currentIgId) continue;
+
+      const ts = notifToIso(r.updatedAt || r.createdAt);
+      const id = `rule_${doc.id}_${r.enabled ? 'on' : 'off'}`;
+      items.push({
+        id,
+        category: 'system',
+        title: r.enabled ? 'Automation Rule Active' : 'Automation Rule Paused',
+        detail: `Trigger "${r.keyword || 'keyword'}" (${r.type || 'COMMENT'})${r.triggerCount ? ` — triggered ${r.triggerCount} time${r.triggerCount === 1 ? '' : 's'}` : ''}.`,
+        actor: null,
+        timestamp: ts,
+        unread: isUnread(id, ts),
+        meta: { status: r.enabled ? 'active' : 'paused', keyword: r.keyword || undefined }
+      });
+    }
+
+    // 5. Organic Follower Growth Deltas
+    const sortedSnaps = snapshotsSnap.docs
+      .map((doc) => doc.data())
+      .filter((s: any) => s.date && typeof s.followersCount === 'number')
+      .sort((a: any, b: any) => String(a.date).localeCompare(String(b.date)));
+
+    for (let i = 1; i < sortedSnaps.length; i++) {
+      const prev = sortedSnaps[i - 1];
+      const curr = sortedSnaps[i];
+      const delta = Number(curr.followersCount) - Number(prev.followersCount);
+      if (delta === 0) continue;
+
+      const ts = notifToIso(curr.updatedAt || `${curr.date}T12:00:00.000Z`);
+      const id = `growth_${currentIgId}_${curr.date}_${delta}`;
+      items.push({
+        id,
+        category: 'growth',
+        title: delta > 0 ? 'Organic Follower Growth' : 'Follower Count Update',
+        detail: delta > 0
+          ? `+${delta} new follower${delta === 1 ? '' : 's'} recorded on ${curr.date} (total: ${curr.followersCount}).`
+          : `${delta} follower${Math.abs(delta) === 1 ? '' : 's'} change on ${curr.date} (total: ${curr.followersCount}).`,
+        actor: username ? `@${username}` : null,
+        timestamp: ts,
+        unread: isUnread(id, ts),
+        meta: { delta }
+      });
+    }
+
+    items.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+    const sliced = items.slice(0, limit);
+    const unreadCount = sliced.reduce((acc, item) => acc + (item.unread ? 1 : 0), 0);
+    const fingerprint = `${currentIgId}|${unreadCount}|${sliced[0]?.id || 'none'}|${sliced[0]?.timestamp || '0'}|${sliced.length}`;
+
+    res.json({
+      success: true,
+      account: {
+        instagramUserId: currentIgId,
+        username,
+        authProvider
+      },
+      unreadCount,
+      fingerprint,
+      syncedAt: new Date().toISOString(),
+      items: sliced
+    });
+  } catch (error: any) {
+    console.error('[Notifications] Error fetching activity logs:', error.message);
+    res.status(500).json({ error: 'Failed to load activity logs', details: error.message });
+  }
+});
+
+app.post('/api/notifications/mark-read', verifyFirebaseToken, async (req: any, res) => {
+  const firebaseUid = req.firebaseUid;
+  const { markAll, ids } = req.body || {};
+
+  try {
+    const userData = await getUserData(firebaseUid);
+    if (!userData || !userData.instagramUserId) {
+      return res.status(400).json({ error: 'Instagram account not connected' });
+    }
+
+    const currentIgId = String(userData.instagramUserId);
+    const stateRef = db.collection('users').doc(firebaseUid).collection('notificationState').doc(currentIgId);
+
+    if (markAll) {
+      const nowIso = new Date().toISOString();
+      await stateRef.set(
+        {
+          instagramUserId: currentIgId,
+          lastReadAt: nowIso,
+          readIds: [],
+          updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        },
+        { merge: true }
+      );
+      return res.json({ success: true, lastReadAt: nowIso });
+    }
+
+    if (Array.isArray(ids) && ids.length > 0) {
+      const existingSnap = await stateRef.get();
+      const existingIds: string[] = existingSnap.exists && Array.isArray(existingSnap.data()?.readIds)
+        ? existingSnap.data()!.readIds
+        : [];
+      const merged = Array.from(new Set([...existingIds, ...ids.map(String)])).slice(-200);
+
+      await stateRef.set(
+        {
+          instagramUserId: currentIgId,
+          readIds: merged,
+          updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        },
+        { merge: true }
+      );
+      return res.json({ success: true, readCount: merged.length });
+    }
+
+    return res.status(400).json({ error: 'Specify markAll: true or a non-empty ids array' });
+  } catch (error: any) {
+    console.error('[Notifications] Error marking read:', error.message);
+    res.status(500).json({ error: 'Failed to update read status', details: error.message });
+  }
+});
+
+// ============================================================================
+// PERSONALIZED ENGAGEMENT INBOX ROUTES (inlined from routes/engagement.routes.ts)
+// ============================================================================
+
+async function setCommentHidden(
+  commentId: string,
+  hide: boolean,
+  accessToken: string,
+  graphBase = 'https://graph.facebook.com/v19.0'
+): Promise<{ success: boolean; error?: string }> {
+  try {
+    await axios.post(`${graphBase}/${commentId}`, null, {
+      params: { hide: hide ? 'true' : 'false', access_token: accessToken }
+    });
+    return { success: true };
+  } catch (error: any) {
+    return { success: false, error: error.response?.data?.error?.message || error.message };
+  }
+}
+
+function classifyCommentIntent(text: string): 'lead' | 'question' | 'support' | 'positive' | 'general' {
+  const t = (text || '').toLowerCase();
+  if (/\b(price|cost|how much|buy|order|link|dm|purchase|rate|pricing|available|ship|shipping|discount|promo|deal)\b/.test(t)) return 'lead';
+  if (/\b(issue|problem|broken|bug|help|not working|refund|cancel|error|wrong|complaint|late|missing)\b/.test(t)) return 'support';
+  if (t.includes('?') || /^(how|what|where|when|why|can|do|does|is|are|will)\b/.test(t.trim())) return 'question';
+  if (/\b(love|awesome|great|amazing|fire|nice|best|beautiful|congrats|wow|cool|thanks|thank you|lit)\b|[❤️🔥😍👏🙌💯]/.test(t)) return 'positive';
+  return 'general';
+}
+
+function buildEngagementFallbackSuggestions(username: string, tone: string, intent: string) {
+  const handle = username ? `@${username.replace(/^@/, '')}` : 'there';
+  if (intent === 'lead') {
+    return [
+      { label: 'Warm & Quick', text: `Hey ${handle}! Thanks for asking — we just sent you the details in DM! 🙌` },
+      { label: 'Helpful & Detailed', text: `Hi ${handle}, great question! Drop us a quick DM and we'll share full pricing and availability right away.` },
+      { label: 'Conversion / CTA', text: `Hey ${handle}! Check the link in our bio or message us directly so we can get you set up today ✨` }
+    ];
+  }
+  if (intent === 'support') {
+    return [
+      { label: 'Supportive', text: `Hi ${handle}, sorry about the trouble! Please DM us your details and our team will resolve this right away.` },
+      { label: 'Action-Oriented', text: `Thanks for flagging this, ${handle}. We're on it — send us a quick DM so we can look into it for you.` },
+      { label: 'Reassuring', text: `We've got you covered, ${handle}! Reach out via DM and we'll make sure everything is sorted out.` }
+    ];
+  }
+  if (tone === 'professional') {
+    return [
+      { label: 'Professional', text: `Thank you for your comment, ${handle}. We appreciate your engagement and are happy to help with any questions.` },
+      { label: 'Helpful', text: `Hi ${handle}, thanks for reaching out! Let us know if you'd like any additional information.` },
+      { label: 'Direct CTA', text: `Appreciate your interest, ${handle}. Feel free to send us a direct message for more details.` }
+    ];
+  }
+  return [
+    { label: 'Warm & Quick', text: `Thanks so much ${handle}! Really appreciate the support 🙌✨` },
+    { label: 'Engaging', text: `So glad you liked this, ${handle}! What was your favorite part? 💬` },
+    { label: 'Community CTA', text: `Thank you ${handle}! Stay tuned — we have even more coming soon 🚀` }
+  ];
+}
+
+app.get('/api/engagement/inbox', verifyFirebaseToken, async (req: any, res) => {
+  const firebaseUid = req.firebaseUid;
+  try {
+    const userData = await getUserData(firebaseUid);
+    if (!userData || !userData.instagramAccessToken || !userData.instagramUserId) {
+      return res.status(400).json({ error: 'Instagram account not connected' });
+    }
+
+    const { instagramAccessToken, instagramUserId } = userData;
+    const currentIgId = String(instagramUserId);
+    const username = userData.instagramUsername || '';
+    const authProvider = userData.instagramAuthProvider === 'instagram' ? 'instagram' : 'facebook';
+    const graphBase = getInstagramGraphBase(userData);
+
+    const [mediaRes, stateDoc, replySnap] = await Promise.all([
+      axios.get(`${graphBase}/${currentIgId}/media`, {
+        params: {
+          fields: 'id,caption,media_type,media_url,thumbnail_url,permalink,timestamp,comments_count',
+          limit: 12,
+          access_token: instagramAccessToken
+        }
+      }),
+      db.collection('users').doc(firebaseUid).collection('engagementState').doc(currentIgId).get(),
+      db.collection('replyHistory').where('userId', '==', firebaseUid).get()
+    ]);
+
+    const rawPosts: any[] = mediaRes.data?.data || [];
+    const stateData = stateDoc.exists ? stateDoc.data() || {} : {};
+    const resolvedSet = new Set<string>(Array.isArray(stateData.resolvedIds) ? stateData.resolvedIds : []);
+    const brandVoice = {
+      businessName: stateData.brandVoice?.businessName || username || '',
+      brandDescription: stateData.brandVoice?.brandDescription || '',
+      defaultTone: stateData.brandVoice?.defaultTone || 'friendly'
+    };
+
+    const autoRepliedMap = new Map<string, { source: 'auto' | 'manual'; replyMessage: string; dmSent: boolean }>();
+    for (const doc of replySnap.docs) {
+      const d = doc.data();
+      if (String(d.instagramUserId || '') !== currentIgId) continue;
+      if (d.status !== 'sent' || !d.instagramCommentId) continue;
+      const cid = String(d.instagramCommentId);
+      const isManual = d.source === 'manual' || d.channel === 'MANUAL_COMMENT' || d.channel === 'MANUAL_DM';
+      autoRepliedMap.set(cid, {
+        source: isManual ? 'manual' : 'auto',
+        replyMessage: d.replyMessage || d.dmMessage || '',
+        dmSent: Boolean(d.dmStatus === 'sent' || d.channel === 'MANUAL_DM')
+      });
+    }
+
+    const postsWithComments = rawPosts.filter((p) => p?.id);
+    const items: any[] = [];
+    const batchSize = 5;
+
+    for (let i = 0; i < postsWithComments.length; i += batchSize) {
+      const batch = postsWithComments.slice(i, i + batchSize);
+      const batchResults = await Promise.all(
+        batch.map(async (post) => {
+          try {
+            const cRes = await axios.get(`${graphBase}/${post.id}/comments`, {
+              params: {
+                fields: 'id,text,timestamp,from,username,hidden,like_count,replies{id,text,timestamp,username,from}',
+                limit: 25,
+                access_token: instagramAccessToken
+              }
+            });
+            return { post, comments: cRes.data?.data || [] };
+          } catch {
+            try {
+              const fallbackRes = await axios.get(`${graphBase}/${post.id}/comments`, {
+                params: {
+                  fields: 'id,text,timestamp,from,username,hidden,like_count',
+                  limit: 25,
+                  access_token: instagramAccessToken
+                }
+              });
+              return { post, comments: fallbackRes.data?.data || [] };
+            } catch {
+              return { post, comments: [] };
+            }
+          }
+        })
+      );
+
+      for (const { post, comments } of batchResults) {
+        for (const c of comments) {
+          if (!c?.id) continue;
+          const commenterUsername = c.from?.username || c.username || 'instagram_user';
+          if (username && commenterUsername.toLowerCase() === username.toLowerCase()) continue;
+
+          const cid = String(c.id);
+          const replies: any[] = Array.isArray(c.replies?.data)
+            ? c.replies.data.map((r: any) => ({
+                id: String(r.id),
+                username: r.from?.username || r.username || username || 'owner',
+                text: r.text || '',
+                timestamp: r.timestamp || new Date().toISOString()
+              }))
+            : [];
+
+          const historyEntry = autoRepliedMap.get(cid);
+          const ownerRepliedInThread = replies.some(
+            (r) => username && r.username.toLowerCase() === username.toLowerCase()
+          );
+
+          let status: 'unreplied' | 'auto_replied' | 'replied' = 'unreplied';
+          if (historyEntry?.source === 'auto') status = 'auto_replied';
+          else if (historyEntry?.source === 'manual' || ownerRepliedInThread) status = 'replied';
+
+          const text = c.text || '';
+          items.push({
+            id: cid,
+            mediaId: String(post.id),
+            postCaption: post.caption || '',
+            postImageUrl: post.thumbnail_url || post.media_url || null,
+            postPermalink: post.permalink || null,
+            username: commenterUsername,
+            text,
+            timestamp: c.timestamp || new Date().toISOString(),
+            likeCount: Number(c.like_count || 0),
+            hidden: Boolean(c.hidden),
+            resolved: resolvedSet.has(cid),
+            status,
+            dmSent: Boolean(historyEntry?.dmSent),
+            intent: classifyCommentIntent(text),
+            replies
+          });
+        }
+      }
+    }
+
+    items.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+
+    const posts = postsWithComments.map((p) => ({
+      id: String(p.id),
+      caption: p.caption || '',
+      imageUrl: p.thumbnail_url || p.media_url || null,
+      commentsCount: Number(p.comments_count || 0),
+      timestamp: p.timestamp || null
+    }));
+
+    const unrepliedCount = items.reduce((sum, item) => sum + (item.status === 'unreplied' && !item.resolved ? 1 : 0), 0);
+    const fingerprint = `${currentIgId}|${items.length}|${unrepliedCount}|${items[0]?.id || 'none'}|${items[0]?.timestamp || '0'}|${resolvedSet.size}`;
+
+    res.json({
+      success: true,
+      account: { instagramUserId: currentIgId, username, authProvider },
+      brandVoice,
+      posts,
+      items,
+      fingerprint,
+      syncedAt: new Date().toISOString()
+    });
+  } catch (error: any) {
+    console.error('[Engagement] Inbox error:', error.response?.data || error.message);
+    res.status(500).json({ error: 'Failed to load engagement inbox', details: error.response?.data?.error?.message || error.message });
+  }
+});
+
+app.post('/api/engagement/reply', verifyFirebaseToken, async (req: any, res) => {
+  const firebaseUid = req.firebaseUid;
+  const { commentId, mediaId, commenterUsername, originalComment, message, mode = 'comment' } = req.body || {};
+  if (!commentId || !message || !String(message).trim()) {
+    return res.status(400).json({ error: 'commentId and message are required' });
+  }
+
+  try {
+    const userData = await getUserData(firebaseUid);
+    if (!userData || !userData.instagramAccessToken || !userData.instagramUserId) {
+      return res.status(400).json({ error: 'Instagram account not connected' });
+    }
+
+    const { instagramAccessToken, instagramUserId } = userData;
+    const currentIgId = String(instagramUserId);
+    const graphBase = getInstagramGraphBase(userData);
+    const cleanMessage = String(message).trim();
+
+    let commentResult: any = null;
+    let dmResult: any = null;
+
+    if (mode === 'comment' || mode === 'both') {
+      commentResult = await sendReplyToComment(String(commentId), cleanMessage, instagramAccessToken, graphBase);
+    }
+    if (mode === 'dm' || mode === 'both') {
+      dmResult = await sendPrivateReplyToComment(currentIgId, String(commentId), cleanMessage, instagramAccessToken, graphBase);
+    }
+
+    const succeeded = Boolean(commentResult?.success || dmResult?.success);
+    if (!succeeded) {
+      return res.status(502).json({ error: commentResult?.error || dmResult?.error || 'Instagram rejected the reply' });
+    }
+
+    await db.collection('replyHistory').add({
+      userId: firebaseUid,
+      instagramUserId: currentIgId,
+      instagramMediaId: mediaId || null,
+      instagramCommentId: String(commentId),
+      instagramReplyId: commentResult?.replyId || null,
+      dmMessageId: dmResult?.messageId || null,
+      dmStatus: dmResult ? (dmResult.success ? 'sent' : 'failed') : null,
+      originalComment: originalComment || '',
+      originalCommenter: commenterUsername || null,
+      replyMessage: mode === 'dm' ? '' : cleanMessage,
+      dmMessage: mode === 'comment' ? null : cleanMessage,
+      status: 'sent',
+      source: 'manual',
+      channel: mode === 'dm' ? 'MANUAL_DM' : 'MANUAL_COMMENT',
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      sentAt: admin.firestore.FieldValue.serverTimestamp()
+    });
+
+    res.json({
+      success: true,
+      replyId: commentResult?.replyId || null,
+      dmSent: Boolean(dmResult?.success),
+      dmError: dmResult && !dmResult.success ? dmResult.error : null
+    });
+  } catch (error: any) {
+    res.status(500).json({ error: 'Failed to send reply', details: error.message });
+  }
+});
+
+app.post('/api/engagement/ai-suggest', verifyFirebaseToken, async (req: any, res) => {
+  const {
+    commentText = '',
+    commenterUsername = '',
+    postCaption = '',
+    tone = 'friendly',
+    brandContext = '',
+    businessName = '',
+    mode = 'comment'
+  } = req.body || {};
+
+  if (!String(commentText).trim()) {
+    return res.status(400).json({ error: 'commentText is required' });
+  }
+
+  const intent = classifyCommentIntent(commentText);
+  const safeTone = ['friendly', 'professional', 'sales', 'supportive'].includes(tone) ? tone : 'friendly';
+
+  const systemPrompt =
+    'You are an enterprise social media community manager crafting Instagram replies for a business. ' +
+    'Return ONLY valid JSON: {"suggestions":[{"label":string,"text":string}]}. ' +
+    'Provide exactly 3 distinct, natural, ready-to-send reply options (each under 180 characters, matching the requested tone and channel). ' +
+    'Never invent fake prices or URLs not provided in brandContext.';
+
+  const userPayload = JSON.stringify({
+    businessName: businessName || 'Our Brand',
+    brandContext: brandContext || 'Helpful, authentic brand engaging with its Instagram audience.',
+    tone: safeTone,
+    channel: mode === 'dm' ? 'Private DM' : 'Public Instagram Comment Reply',
+    detectedIntent: intent,
+    postCaption: String(postCaption).slice(0, 240),
+    commenterUsername: commenterUsername ? `@${String(commenterUsername).replace(/^@/, '')}` : 'user',
+    commentText: String(commentText).slice(0, 500)
+  });
+
+  const gemini = getGeminiClient();
+  if (gemini) {
+    try {
+      const response = await gemini.models.generateContent({
+        model: 'gemini-2.5-flash',
+        contents: `${systemPrompt}\n\nContext:\n${userPayload}`,
+        config: { temperature: 0.7, responseMimeType: 'application/json' }
+      });
+      const raw = response.text;
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed.suggestions) && parsed.suggestions.length > 0) {
+          return res.json({
+            success: true,
+            provider: 'gemini',
+            intent,
+            suggestions: parsed.suggestions.slice(0, 3).map((s: any, idx: number) => ({
+              label: String(s.label || `Option ${idx + 1}`),
+              text: String(s.text || '').trim()
+            })).filter((s: any) => s.text)
+          });
+        }
+      }
+    } catch (err: any) {
+      console.warn('[Engagement AI] Gemini failed, trying OpenAI:', err.message);
+    }
+  }
+
+  const openai = getOpenAIClient();
+  if (openai) {
+    try {
+      const completion = await openai.chat.completions.create({
+        model: 'gpt-4o-mini',
+        temperature: 0.7,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPayload }
+        ]
+      });
+      const raw = completion.choices[0]?.message?.content;
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed.suggestions) && parsed.suggestions.length > 0) {
+          return res.json({
+            success: true,
+            provider: 'openai',
+            intent,
+            suggestions: parsed.suggestions.slice(0, 3).map((s: any, idx: number) => ({
+              label: String(s.label || `Option ${idx + 1}`),
+              text: String(s.text || '').trim()
+            })).filter((s: any) => s.text)
+          });
+        }
+      }
+    } catch (err: any) {
+      console.warn('[Engagement AI] OpenAI failed, using templates:', err.message);
+    }
+  }
+
+  return res.json({
+    success: true,
+    provider: 'template',
+    intent,
+    suggestions: buildEngagementFallbackSuggestions(commenterUsername, safeTone, intent)
+  });
+});
+
+app.post('/api/engagement/hide', verifyFirebaseToken, async (req: any, res) => {
+  const firebaseUid = req.firebaseUid;
+  const { commentId, hide } = req.body || {};
+  if (!commentId || typeof hide !== 'boolean') {
+    return res.status(400).json({ error: 'commentId and boolean hide are required' });
+  }
+  try {
+    const userData = await getUserData(firebaseUid);
+    if (!userData || !userData.instagramAccessToken || !userData.instagramUserId) {
+      return res.status(400).json({ error: 'Instagram account not connected' });
+    }
+    const result = await setCommentHidden(String(commentId), hide, userData.instagramAccessToken, getInstagramGraphBase(userData));
+    if (!result.success) return res.status(502).json({ error: result.error || 'Failed to update comment visibility' });
+    res.json({ success: true, hidden: hide });
+  } catch (error: any) {
+    res.status(500).json({ error: 'Failed to update comment visibility', details: error.message });
+  }
+});
+
+app.post('/api/engagement/resolve', verifyFirebaseToken, async (req: any, res) => {
+  const firebaseUid = req.firebaseUid;
+  const { commentId, resolved } = req.body || {};
+  if (!commentId || typeof resolved !== 'boolean') {
+    return res.status(400).json({ error: 'commentId and boolean resolved are required' });
+  }
+  try {
+    const userData = await getUserData(firebaseUid);
+    if (!userData || !userData.instagramUserId) {
+      return res.status(400).json({ error: 'Instagram account not connected' });
+    }
+    const currentIgId = String(userData.instagramUserId);
+    const stateRef = db.collection('users').doc(firebaseUid).collection('engagementState').doc(currentIgId);
+    const snap = await stateRef.get();
+    const existing: string[] = snap.exists && Array.isArray(snap.data()?.resolvedIds) ? snap.data()!.resolvedIds : [];
+    const cid = String(commentId);
+    const nextResolved = resolved ? Array.from(new Set([...existing, cid])).slice(-500) : existing.filter((id) => id !== cid);
+    await stateRef.set(
+      { instagramUserId: currentIgId, resolvedIds: nextResolved, updatedAt: admin.firestore.FieldValue.serverTimestamp() },
+      { merge: true }
+    );
+    res.json({ success: true, resolved });
+  } catch (error: any) {
+    res.status(500).json({ error: 'Failed to update resolved state', details: error.message });
+  }
+});
+
+app.post('/api/engagement/brand-voice', verifyFirebaseToken, async (req: any, res) => {
+  const firebaseUid = req.firebaseUid;
+  const { businessName = '', brandDescription = '', defaultTone = 'friendly' } = req.body || {};
+  try {
+    const userData = await getUserData(firebaseUid);
+    if (!userData || !userData.instagramUserId) {
+      return res.status(400).json({ error: 'Instagram account not connected' });
+    }
+    const currentIgId = String(userData.instagramUserId);
+    const safeTone = ['friendly', 'professional', 'sales', 'supportive'].includes(defaultTone) ? defaultTone : 'friendly';
+    const brandVoice = {
+      businessName: String(businessName).slice(0, 80).trim(),
+      brandDescription: String(brandDescription).slice(0, 500).trim(),
+      defaultTone: safeTone
+    };
+    await db.collection('users').doc(firebaseUid).collection('engagementState').doc(currentIgId).set(
+      { instagramUserId: currentIgId, brandVoice, updatedAt: admin.firestore.FieldValue.serverTimestamp() },
+      { merge: true }
+    );
+    res.json({ success: true, brandVoice });
+  } catch (error: any) {
+    res.status(500).json({ error: 'Failed to save brand voice', details: error.message });
+  }
 });
 
 // ============================================================================
