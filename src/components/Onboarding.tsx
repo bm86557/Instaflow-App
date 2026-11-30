@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { motion } from 'motion/react';
-import { Layers, Instagram, ShieldCheck, Zap, ArrowRight, Loader2, CheckCircle2 } from 'lucide-react';
-import { auth } from '../lib/firebase';
+import { Layers, Instagram, ShieldCheck, Zap, ArrowRight, Loader2, CheckCircle2, LogOut } from 'lucide-react';
+import { auth, logoutUser } from '../lib/firebase';
 
 interface OnboardingProps {
   onSuccess: () => void;
@@ -9,7 +9,22 @@ interface OnboardingProps {
 
 export default function Onboarding({ onSuccess }: OnboardingProps) {
   const [isConnecting, setIsConnecting] = useState(false);
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const handleLogout = async () => {
+    setIsLoggingOut(true);
+    try {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'include'
+      }).catch(() => {});
+      await logoutUser();
+    } catch (err) {
+      console.error('[Onboarding] Logout failed:', err);
+      setIsLoggingOut(false);
+    }
+  };
 
   const handleConnect = async (mode: 'facebook' | 'instagram' = 'instagram') => {
     setIsConnecting(true);
@@ -91,6 +106,29 @@ export default function Onboarding({ onSuccess }: OnboardingProps) {
         <div className="absolute bottom-0 right-0 w-64 h-64 bg-purple-500/20 blur-[120px] rounded-full translate-x-1/2 translate-y-1/2" />
 
         <div className="relative z-10">
+          {/* Signed-in user bar + Logout */}
+          <div className="flex items-center justify-between gap-3 mb-6 pb-4 border-b border-white/10">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-2 h-2 rounded-full bg-emerald-400 flex-shrink-0" />
+              <span className="text-xs text-white/60 truncate">
+                {auth.currentUser?.email || 'Signed in'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handleLogout}
+              disabled={isLoggingOut}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-white/5 hover:bg-red-500/20 border border-white/10 hover:border-red-500/30 text-white/75 hover:text-red-300 text-xs font-bold uppercase tracking-wider transition-all disabled:opacity-50 flex-shrink-0"
+            >
+              {isLoggingOut ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <LogOut className="w-3.5 h-3.5" />
+              )}
+              {isLoggingOut ? 'Signing Out...' : 'Logout'}
+            </button>
+          </div>
+
           <div className="flex justify-center mb-8">
             <div className="w-20 h-20 bg-gradient-to-tr from-yellow-400 via-red-500 to-purple-600 rounded-3xl flex items-center justify-center active-glow transform -rotate-6">
               <Layers className="text-white w-10 h-10" />
@@ -195,8 +233,8 @@ export default function Onboarding({ onSuccess }: OnboardingProps) {
             </div>
           )}
 
-          <p className="mt-8 text-[10px] text-white/20 font-bold uppercase tracking-widest px-8">
-            Requires an Instagram Business or Creator account linked to a Facebook Page.
+          <p className="mt-8 text-[10px] text-white/30 font-bold uppercase tracking-widest px-8">
+            Supports Direct Instagram Business/Creator Login or Facebook Page Login.
           </p>
         </div>
       </motion.div>

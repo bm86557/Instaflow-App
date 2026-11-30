@@ -49,11 +49,34 @@ export const logoutUser = async() => {
     return {success:false, error: error.message};
   }
 };
-export const resetPassword = async(email) =>{
-try {
-  await sendPasswordResetEmail(auth,email);
-  return {success: true}
-} catch (error) {
-  return {success:false, error: error.message};
-}
+export const resetPassword = async (email) => {
+  const cleanEmail = String(email || '').trim();
+  if (!cleanEmail) {
+    return { success: false, error: 'auth/invalid-email', message: 'Please enter a valid email address.' };
+  }
+
+  try {
+    const actionCodeSettings =
+      typeof window !== 'undefined' && window.location?.origin
+        ? { url: window.location.origin, handleCodeInApp: false }
+        : undefined;
+
+    try {
+      await sendPasswordResetEmail(auth, cleanEmail, actionCodeSettings);
+    } catch (innerError) {
+      // If the current origin isn't whitelisted in Firebase Authorized Domains yet, retry with Firebase default redirect
+      if (
+        innerError?.code === 'auth/unauthorized-continue-uri' ||
+        innerError?.code === 'auth/invalid-continue-uri'
+      ) {
+        await sendPasswordResetEmail(auth, cleanEmail);
+      } else {
+        throw innerError;
+      }
+    }
+
+    return { success: true };
+  } catch (error) {
+    return { success: false, error: error.code || 'auth/unknown', message: error.message };
+  }
 };
