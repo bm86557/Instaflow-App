@@ -415,7 +415,7 @@ async function findMatchingRuleWithNarration(text: string, rules: any[]): Promis
         'Match if the user message has the same meaning or intent as the rule keyword or narration.\n\n' +
         JSON.stringify({ message: text, rules: ruleSummaries });
       const response = await geminiClient.models.generateContent({
-        model: 'gemini-2.5-flash',
+        model: process.env.GEMINI_MODEL?.trim() || 'gemini-3.8-flash',
         contents: prompt,
         config: { temperature: 0, responseMimeType: 'application/json' }
       });
@@ -801,19 +801,43 @@ async function processComment(instagramUserId: string, commentData: any) {
 
 const POLL_MAX_COMMENT_AGE_MS = 24 * 60 * 60 * 1000;
 
-async function pollCommentsForUser(firebaseUid: string) {
-  const userDoc = await db.collection('users').doc(firebaseUid).get();
+async function pollCommentsForUser(firebaseUid: string, options: { force?: boolean } = {}) {
+  const force = Boolean(options.force);
+  const [userDoc, secSettingsDoc, sentRepliesSnap] = await Promise.all([
+    db.collection('users').doc(firebaseUid).get(),
+    db.collection('users').doc(firebaseUid).collection('securitySettings').doc('config').get(),
+    db.collection('replyHistory').where('userId', '==', firebaseUid).where('status', '==', 'sent').get()
+  ]);
+
   if (!userDoc.exists) {
-    return { checkedMedia: 0, checkedComments: 0, skipped: 'User not found' };
+    return { checkedMedia: 0, totalComments: 0, checkedComments: 0, repliedCount: 0, alreadyRepliedCount: 0, skipped: 'User not found' };
+  }
+
+  if (secSettingsDoc.exists && secSettingsDoc.data()?.globalAutomationPaused) {
+    return {
+      checkedMedia: 0,
+      totalComments: 0,
+      checkedComments: 0,
+      repliedCount: 0,
+      alreadyRepliedCount: 0,
+      skipped: 'Global automation is paused in Security Sanctum → Safety Guardrails.'
+    };
   }
 
   const userData = userDoc.data() || {};
   const instagramUserId = userData.instagramUserId;
+  const ownerUsername = (userData.instagramUsername || '').toLowerCase();
   const accessToken = decryptToken(userData.instagramAccessToken);
 
   if (!instagramUserId || !accessToken) {
-    return { checkedMedia: 0, checkedComments: 0, skipped: 'Instagram not connected' };
+    return { checkedMedia: 0, totalComments: 0, checkedComments: 0, repliedCount: 0, alreadyRepliedCount: 0, skipped: 'Instagram not connected' };
   }
+
+  const repliedCommentIds = new Set<string>();
+  sentRepliesSnap.docs.forEach((doc) => {
+    const cid = doc.data()?.instagramCommentId;
+    if (cid) repliedCommentIds.add(String(cid));
+  });
 
   const graphBase = getInstagramGraphBase(userData);
   const mediaRes = await axios.get(`${graphBase}/${instagramUserId}/media`, {
@@ -825,7 +849,10 @@ async function pollCommentsForUser(firebaseUid: string) {
   });
 
   const mediaList: any[] = mediaRes.data?.data || [];
+  let totalComments = 0;
   let checkedComments = 0;
+  let alreadyRepliedCount = 0;
+  let repliedCount = 0;
 
   for (const media of mediaList) {
     try {
@@ -840,8 +867,17 @@ async function pollCommentsForUser(firebaseUid: string) {
       const comments: any[] = commentsRes.data?.data || [];
       for (const comment of comments) {
         if (!comment?.id || !comment?.text) continue;
+        const commenterUsername = (comment.from?.username || comment.username || '').toLowerCase();
+        if (ownerUsername && commenterUsername === ownerUsername) continue;
 
-        if (comment.timestamp) {
+        totalComments++;
+        const cid = String(comment.id);
+        if (repliedCommentIds.has(cid)) {
+          alreadyRepliedCount++;
+          continue;
+        }
+
+        if (!force && comment.timestamp) {
           const ageMs = Date.now() - new Date(comment.timestamp).getTime();
           if (!Number.isNaN(ageMs) && ageMs > POLL_MAX_COMMENT_AGE_MS) {
             continue;
@@ -850,20 +886,30 @@ async function pollCommentsForUser(firebaseUid: string) {
 
         checkedComments++;
         await processComment(instagramUserId, {
-          id: comment.id,
+          id: cid,
           text: comment.text,
           timestamp: comment.timestamp || null,
           from: comment.from || (comment.username ? { id: '', username: comment.username } : undefined),
           media: { id: media.id },
           _source: 'poll'
         });
+
+        const newlySent = await db.collection('replyHistory')
+          .where('instagramCommentId', '==', cid)
+          .where('status', '==', 'sent')
+          .limit(1)
+          .get();
+        if (!newlySent.empty) {
+          repliedCount++;
+          repliedCommentIds.add(cid);
+        }
       }
     } catch (err: any) {
       console.error(`[Poll] Failed to fetch comments for media ${media.id}:`, err.response?.data || err.message);
     }
   }
 
-  return { checkedMedia: mediaList.length, checkedComments };
+  return { checkedMedia: mediaList.length, totalComments, checkedComments, repliedCount, alreadyRepliedCount };
 }
 
 // ============================================================================
@@ -2371,7 +2417,7 @@ app.patch('/api/automation/rules/:ruleId/toggle', verifyFirebaseToken, async (re
 app.post('/api/automation/poll-comments', verifyFirebaseToken, async (req: any, res) => {
   const firebaseUid = req.firebaseUid;
   try {
-    const result = await pollCommentsForUser(firebaseUid);
+    const result = await pollCommentsForUser(firebaseUid, { force: true });
     res.json({ success: true, ...result });
   } catch (error: any) {
     console.error('[Automation] Error polling comments:', error.response?.data || error.message);
@@ -3310,8 +3356,84 @@ function classifyCommentIntent(text: string): 'lead' | 'question' | 'support' | 
   return 'general';
 }
 
-function buildEngagementFallbackSuggestions(username: string, tone: string, intent: string) {
+let cachedVercelGeminiModels: { fetchedAt: number; models: string[] } | null = null;
+
+async function getAvailableVercelGeminiModels(gemini: GoogleGenAI): Promise<string[]> {
+  const preferred = process.env.GEMINI_MODEL?.trim() || 'gemini-3.8-flash';
+  const now = Date.now();
+  if (cachedVercelGeminiModels && now - cachedVercelGeminiModels.fetchedAt < 10 * 60 * 1000) {
+    return Array.from(new Set([preferred, ...cachedVercelGeminiModels.models]));
+  }
+  const discovered: string[] = [];
+  try {
+    const pager = await gemini.models.list();
+    for await (const m of pager as any) {
+      const shortName = String(m?.name || '').replace(/^models\//, '');
+      const methods: string[] = Array.isArray(m?.supportedActions)
+        ? m.supportedActions
+        : Array.isArray(m?.supportedGenerationMethods)
+        ? m.supportedGenerationMethods
+        : [];
+      const supportsGen = methods.length === 0 || methods.includes('generateContent');
+      if (
+        supportsGen &&
+        shortName.startsWith('gemini-') &&
+        !shortName.includes('embedding') &&
+        !shortName.includes('vision') &&
+        !shortName.includes('tts') &&
+        !shortName.includes('image') &&
+        !shortName.includes('robotics') &&
+        !shortName.includes('computer-use')
+      ) {
+        discovered.push(shortName);
+      }
+    }
+  } catch {}
+  discovered.sort((a, b) => {
+    const score = (n: string) => (n.includes('flash-lite') ? 0 : n.includes('flash') ? 1 : 2);
+    return score(a) - score(b);
+  });
+  const combined = Array.from(new Set([preferred, ...discovered])).slice(0, 5);
+  cachedVercelGeminiModels = { fetchedAt: now, models: combined };
+  return combined;
+}
+
+function parseEngagementAiJson(raw: string): any | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      try {
+        return JSON.parse(cleaned.slice(start, end + 1));
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+function buildEngagementFallbackSuggestions(
+  username: string,
+  tone: string,
+  intent: string,
+  businessName = '',
+  brandContext = ''
+) {
   const handle = username ? `@${username.replace(/^@/, '')}` : 'there';
+  const brand = businessName?.trim() ? ` — ${businessName.trim()}` : '';
+  const ctxSnippet = brandContext?.trim() ? brandContext.trim().slice(0, 130) : '';
+  if (ctxSnippet) {
+    return [
+      { label: 'Brand-Specific', text: `Hey ${handle}! ${ctxSnippet}` },
+      { label: 'Warm & Direct', text: `Hi ${handle}, thanks for reaching out! ${ctxSnippet}${brand}` },
+      { label: 'Action / CTA', text: `Hey ${handle}! Send us a quick DM and we'll get you started right away${brand} ✨` }
+    ];
+  }
   if (intent === 'lead') {
     return [
       { label: 'Warm & Quick', text: `Hey ${handle}! Thanks for asking — we just sent you the details in DM! 🙌` },
@@ -3481,7 +3603,8 @@ app.get('/api/engagement/inbox', verifyFirebaseToken, async (req: any, res) => {
     }));
 
     const unrepliedCount = items.reduce((sum, item) => sum + (item.status === 'unreplied' && !item.resolved ? 1 : 0), 0);
-    const fingerprint = `${currentIgId}|${items.length}|${unrepliedCount}|${items[0]?.id || 'none'}|${items[0]?.timestamp || '0'}|${resolvedSet.size}`;
+    const voiceHash = `${brandVoice.businessName}|${brandVoice.defaultTone}|${brandVoice.brandDescription.length}`;
+    const fingerprint = `${currentIgId}|${items.length}|${unrepliedCount}|${items[0]?.id || 'none'}|${items[0]?.timestamp || '0'}|${resolvedSet.size}|${voiceHash}`;
 
     res.json({
       success: true,
@@ -3562,32 +3685,41 @@ app.post('/api/engagement/reply', verifyFirebaseToken, async (req: any, res) => 
 });
 
 app.post('/api/engagement/ai-suggest', verifyFirebaseToken, async (req: any, res) => {
-  const {
-    commentText = '',
-    commenterUsername = '',
-    postCaption = '',
-    tone = 'friendly',
-    brandContext = '',
-    businessName = '',
-    mode = 'comment'
-  } = req.body || {};
+  const firebaseUid = req.firebaseUid;
+  const { commentText = '', commenterUsername = '', postCaption = '', tone, brandContext, businessName, mode = 'comment' } = req.body || {};
+  if (!String(commentText).trim()) return res.status(400).json({ error: 'commentText is required' });
 
-  if (!String(commentText).trim()) {
-    return res.status(400).json({ error: 'commentText is required' });
-  }
+  let savedVoice: any = {};
+  let preferredProvider: 'auto' | 'gemini' | 'openai' = 'auto';
+  try {
+    const userData = await getUserData(firebaseUid);
+    const currentIgId = userData?.instagramUserId ? String(userData.instagramUserId) : null;
+    if (currentIgId) {
+      const [engDoc, acctDoc] = await Promise.all([
+        db.collection('users').doc(firebaseUid).collection('engagementState').doc(currentIgId).get(),
+        db.collection('users').doc(firebaseUid).collection('accountSettings').doc(currentIgId).get()
+      ]);
+      if (engDoc.exists) savedVoice = engDoc.data()?.brandVoice || {};
+      const pref = acctDoc.exists ? acctDoc.data()?.ai?.preferredProvider : null;
+      if (pref === 'gemini' || pref === 'openai' || pref === 'auto') preferredProvider = pref;
+    }
+  } catch {}
 
+  const effectiveBusinessName = String(businessName || savedVoice.businessName || '').trim();
+  const effectiveBrandContext = String(brandContext || savedVoice.brandDescription || '').trim();
+  const effectiveTone = tone || savedVoice.defaultTone || 'friendly';
   const intent = classifyCommentIntent(commentText);
-  const safeTone = ['friendly', 'professional', 'sales', 'supportive'].includes(tone) ? tone : 'friendly';
+  const safeTone = ['friendly', 'professional', 'sales', 'supportive'].includes(effectiveTone) ? effectiveTone : 'friendly';
 
   const systemPrompt =
     'You are an enterprise social media community manager crafting Instagram replies for a business. ' +
     'Return ONLY valid JSON: {"suggestions":[{"label":string,"text":string}]}. ' +
     'Provide exactly 3 distinct, natural, ready-to-send reply options (each under 180 characters, matching the requested tone and channel). ' +
-    'Never invent fake prices or URLs not provided in brandContext.';
+    'Incorporate exact facts, prices, or CTAs from brandContext whenever relevant. Never invent prices or URLs not in brandContext.';
 
   const userPayload = JSON.stringify({
-    businessName: businessName || 'Our Brand',
-    brandContext: brandContext || 'Helpful, authentic brand engaging with its Instagram audience.',
+    businessName: effectiveBusinessName || 'Our Brand',
+    brandContext: effectiveBrandContext || 'Helpful, authentic brand engaging with its Instagram audience.',
     tone: safeTone,
     channel: mode === 'dm' ? 'Private DM' : 'Public Instagram Comment Reply',
     detectedIntent: intent,
@@ -3596,36 +3728,55 @@ app.post('/api/engagement/ai-suggest', verifyFirebaseToken, async (req: any, res
     commentText: String(commentText).slice(0, 500)
   });
 
-  const gemini = getGeminiClient();
-  if (gemini) {
-    try {
-      const response = await gemini.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: `${systemPrompt}\n\nContext:\n${userPayload}`,
-        config: { temperature: 0.7, responseMimeType: 'application/json' }
-      });
-      const raw = response.text;
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed.suggestions) && parsed.suggestions.length > 0) {
-          return res.json({
-            success: true,
-            provider: 'gemini',
-            intent,
-            suggestions: parsed.suggestions.slice(0, 3).map((s: any, idx: number) => ({
-              label: String(s.label || `Option ${idx + 1}`),
-              text: String(s.text || '').trim()
-            })).filter((s: any) => s.text)
+  const providerErrors: string[] = [];
+
+  const tryGemini = async () => {
+    const gemini = getGeminiClient();
+    if (!gemini) {
+      providerErrors.push('Gemini: API key not configured');
+      return null;
+    }
+    const geminiModels = await getAvailableVercelGeminiModels(gemini);
+    for (const model of geminiModels) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const response = await gemini.models.generateContent({
+            model,
+            contents: `${systemPrompt}\n\nContext:\n${userPayload}`,
+            config: { temperature: 0.7, responseMimeType: 'application/json' }
           });
+          const parsed = parseEngagementAiJson(response.text || '');
+          if (Array.isArray(parsed?.suggestions) && parsed.suggestions.length > 0) {
+            return {
+              provider: `gemini (${model})`,
+              suggestions: parsed.suggestions.slice(0, 3).map((s: any, idx: number) => ({
+                label: String(s.label || `Option ${idx + 1}`),
+                text: String(s.text || '').trim()
+              })).filter((s: any) => s.text)
+            };
+          }
+          break;
+        } catch (err: any) {
+          const msg = String(err?.message || err);
+          const isTransient = msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('overloaded');
+          if (isTransient && attempt === 0) {
+            await new Promise((r) => setTimeout(r, 1200));
+            continue;
+          }
+          providerErrors.push(`Gemini (${model}): ${msg.slice(0, 90)}`);
+          break;
         }
       }
-    } catch (err: any) {
-      console.warn('[Engagement AI] Gemini failed, trying OpenAI:', err.message);
     }
-  }
+    return null;
+  };
 
-  const openai = getOpenAIClient();
-  if (openai) {
+  const tryOpenAI = async () => {
+    const openai = getOpenAIClient();
+    if (!openai) {
+      providerErrors.push('OpenAI: API key not configured');
+      return null;
+    }
     try {
       const completion = await openai.chat.completions.create({
         model: 'gpt-4o-mini',
@@ -3636,31 +3787,36 @@ app.post('/api/engagement/ai-suggest', verifyFirebaseToken, async (req: any, res
           { role: 'user', content: userPayload }
         ]
       });
-      const raw = completion.choices[0]?.message?.content;
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed.suggestions) && parsed.suggestions.length > 0) {
-          return res.json({
-            success: true,
-            provider: 'openai',
-            intent,
-            suggestions: parsed.suggestions.slice(0, 3).map((s: any, idx: number) => ({
-              label: String(s.label || `Option ${idx + 1}`),
-              text: String(s.text || '').trim()
-            })).filter((s: any) => s.text)
-          });
-        }
+      const parsed = parseEngagementAiJson(completion.choices[0]?.message?.content || '');
+      if (Array.isArray(parsed?.suggestions) && parsed.suggestions.length > 0) {
+        return {
+          provider: 'openai (gpt-4o-mini)',
+          suggestions: parsed.suggestions.slice(0, 3).map((s: any, idx: number) => ({
+            label: String(s.label || `Option ${idx + 1}`),
+            text: String(s.text || '').trim()
+          })).filter((s: any) => s.text)
+        };
       }
     } catch (err: any) {
-      console.warn('[Engagement AI] OpenAI failed, using templates:', err.message);
+      providerErrors.push(`OpenAI: ${String(err?.message || err).slice(0, 90)}`);
+    }
+    return null;
+  };
+
+  const order = preferredProvider === 'openai' ? [tryOpenAI, tryGemini] : [tryGemini, tryOpenAI];
+  for (const runner of order) {
+    const result = await runner();
+    if (result && result.suggestions.length > 0) {
+      return res.json({ success: true, provider: result.provider, intent, suggestions: result.suggestions });
     }
   }
 
   return res.json({
     success: true,
     provider: 'template',
+    fallbackReason: providerErrors.join(' | ') || 'AI providers unavailable',
     intent,
-    suggestions: buildEngagementFallbackSuggestions(commenterUsername, safeTone, intent)
+    suggestions: buildEngagementFallbackSuggestions(commenterUsername, safeTone, intent, effectiveBusinessName, effectiveBrandContext)
   });
 });
 
@@ -4137,6 +4293,239 @@ app.post('/api/security/zero-trust-purge', verifyFirebaseToken, async (req: any,
     res.json({ success: true, disabledRules, pausedPosts });
   } catch (error: any) {
     res.status(500).json({ error: 'Zero-Trust Purge failed', details: error.message });
+  }
+});
+
+// ============================================================================
+// WORKSPACE & ACCOUNT SETTINGS ROUTES (inlined from routes/settings.routes.ts)
+// ============================================================================
+
+app.get('/api/settings', verifyFirebaseToken, async (req: any, res) => {
+  const firebaseUid = req.firebaseUid;
+  try {
+    const [userData, authUser] = await Promise.all([
+      getUserData(firebaseUid),
+      admin.auth().getUser(firebaseUid).catch(() => null)
+    ]);
+
+    const currentIgId = userData?.instagramUserId ? String(userData.instagramUserId) : null;
+    const username = userData?.instagramUsername || '';
+    const authProvider = userData?.instagramAuthProvider === 'instagram' ? 'instagram' : 'facebook';
+
+    let accountSettingsData: Record<string, any> = {};
+    let engagementStateData: Record<string, any> = {};
+
+    if (currentIgId) {
+      const [acctDoc, engDoc] = await Promise.all([
+        db.collection('users').doc(firebaseUid).collection('accountSettings').doc(currentIgId).get(),
+        db.collection('users').doc(firebaseUid).collection('engagementState').doc(currentIgId).get()
+      ]);
+      accountSettingsData = acctDoc.exists ? acctDoc.data() || {} : {};
+      engagementStateData = engDoc.exists ? engDoc.data() || {} : {};
+    }
+
+    const rawSync = Number(accountSettingsData.notifications?.syncIntervalSeconds);
+    res.json({
+      success: true,
+      account: {
+        instagramUserId: currentIgId,
+        username,
+        profilePictureUrl: userData?.instagramProfilePictureUrl || null,
+        authProvider,
+        connected: Boolean(currentIgId && userData?.instagramAccessToken),
+        connectedAt: secToIso(userData?.connectedAt),
+        tokenEncrypted: Boolean(userData?.tokenEncrypted)
+      },
+      profile: {
+        displayName: userData?.displayName || authUser?.displayName || '',
+        email: authUser?.email || userData?.email || '',
+        emailVerified: Boolean(authUser?.emailVerified),
+        timezone: userData?.timezone || 'UTC'
+      },
+      brandVoice: {
+        businessName: engagementStateData.brandVoice?.businessName ?? username ?? '',
+        brandDescription: engagementStateData.brandVoice?.brandDescription ?? '',
+        defaultTone: engagementStateData.brandVoice?.defaultTone ?? 'friendly'
+      },
+      ai: {
+        preferredProvider: ['auto', 'gemini', 'openai'].includes(accountSettingsData.ai?.preferredProvider)
+          ? accountSettingsData.ai.preferredProvider
+          : 'auto',
+        semanticMatchingEnabled:
+          typeof accountSettingsData.ai?.semanticMatchingEnabled === 'boolean'
+            ? accountSettingsData.ai.semanticMatchingEnabled
+            : true
+      },
+      automation: {
+        defaultReplyMode: ['COMMENT', 'MESSAGE', 'ALL'].includes(accountSettingsData.automation?.defaultReplyMode)
+          ? accountSettingsData.automation.defaultReplyMode
+          : 'COMMENT',
+        defaultDailyLimit: Number.isFinite(Number(accountSettingsData.automation?.defaultDailyLimit))
+          ? Math.max(0, Number(accountSettingsData.automation.defaultDailyLimit))
+          : 0,
+        defaultAutoPublish:
+          typeof accountSettingsData.automation?.defaultAutoPublish === 'boolean'
+            ? accountSettingsData.automation.defaultAutoPublish
+            : true,
+        defaultCaptionFooter:
+          typeof accountSettingsData.automation?.defaultCaptionFooter === 'string'
+            ? accountSettingsData.automation.defaultCaptionFooter
+            : ''
+      },
+      notifications: {
+        notifyAutoReplies:
+          typeof accountSettingsData.notifications?.notifyAutoReplies === 'boolean'
+            ? accountSettingsData.notifications.notifyAutoReplies
+            : true,
+        notifyComments:
+          typeof accountSettingsData.notifications?.notifyComments === 'boolean'
+            ? accountSettingsData.notifications.notifyComments
+            : true,
+        notifyFailures:
+          typeof accountSettingsData.notifications?.notifyFailures === 'boolean'
+            ? accountSettingsData.notifications.notifyFailures
+            : true,
+        notifyGrowth:
+          typeof accountSettingsData.notifications?.notifyGrowth === 'boolean'
+            ? accountSettingsData.notifications.notifyGrowth
+            : true,
+        syncIntervalSeconds: [15, 30, 60].includes(rawSync) ? rawSync : 15
+      },
+      capabilities: {
+        geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+        openaiConfigured: Boolean(process.env.OPENAI_API_KEY?.trim())
+      }
+    });
+  } catch (error: any) {
+    res.status(500).json({ error: 'Failed to load settings', details: error.message });
+  }
+});
+
+app.put('/api/settings', verifyFirebaseToken, async (req: any, res) => {
+  const firebaseUid = req.firebaseUid;
+  const { profile, brandVoice, ai, automation, notifications } = req.body || {};
+  try {
+    const userData = await getUserData(firebaseUid);
+    const currentIgId = userData?.instagramUserId ? String(userData.instagramUserId) : null;
+    const writes: Promise<any>[] = [];
+
+    if (profile && typeof profile === 'object') {
+      const cleanName = String(profile.displayName || '').slice(0, 80).trim();
+      const cleanTz = String(profile.timezone || 'UTC').slice(0, 64).trim() || 'UTC';
+      writes.push(
+        db.collection('users').doc(firebaseUid).set(
+          { displayName: cleanName, timezone: cleanTz, updatedAt: admin.firestore.FieldValue.serverTimestamp() },
+          { merge: true }
+        )
+      );
+      if (cleanName) {
+        writes.push(admin.auth().updateUser(firebaseUid, { displayName: cleanName }).catch(() => {}));
+      }
+    }
+
+    if (currentIgId) {
+      if (brandVoice && typeof brandVoice === 'object') {
+        const safeTone = ['friendly', 'professional', 'sales', 'supportive'].includes(brandVoice.defaultTone)
+          ? brandVoice.defaultTone
+          : 'friendly';
+        writes.push(
+          db.collection('users').doc(firebaseUid).collection('engagementState').doc(currentIgId).set(
+            {
+              instagramUserId: currentIgId,
+              brandVoice: {
+                businessName: String(brandVoice.businessName || '').slice(0, 80).trim(),
+                brandDescription: String(brandVoice.brandDescription || '').slice(0, 500).trim(),
+                defaultTone: safeTone
+              },
+              updatedAt: admin.firestore.FieldValue.serverTimestamp()
+            },
+            { merge: true }
+          )
+        );
+      }
+
+      const accountPayload: Record<string, any> = {
+        instagramUserId: currentIgId,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp()
+      };
+      if (ai && typeof ai === 'object') {
+        accountPayload.ai = {
+          preferredProvider: ['auto', 'gemini', 'openai'].includes(ai.preferredProvider) ? ai.preferredProvider : 'auto',
+          semanticMatchingEnabled: Boolean(ai.semanticMatchingEnabled ?? true)
+        };
+      }
+      if (automation && typeof automation === 'object') {
+        accountPayload.automation = {
+          defaultReplyMode: ['COMMENT', 'MESSAGE', 'ALL'].includes(automation.defaultReplyMode) ? automation.defaultReplyMode : 'COMMENT',
+          defaultDailyLimit: Math.min(1000, Math.max(0, Number(automation.defaultDailyLimit) || 0)),
+          defaultAutoPublish: Boolean(automation.defaultAutoPublish ?? true),
+          defaultCaptionFooter: String(automation.defaultCaptionFooter || '').slice(0, 300)
+        };
+      }
+      if (notifications && typeof notifications === 'object') {
+        const rawSync = Number(notifications.syncIntervalSeconds);
+        accountPayload.notifications = {
+          notifyAutoReplies: Boolean(notifications.notifyAutoReplies ?? true),
+          notifyComments: Boolean(notifications.notifyComments ?? true),
+          notifyFailures: Boolean(notifications.notifyFailures ?? true),
+          notifyGrowth: Boolean(notifications.notifyGrowth ?? true),
+          syncIntervalSeconds: [15, 30, 60].includes(rawSync) ? rawSync : 15
+        };
+      }
+
+      writes.push(
+        db.collection('users').doc(firebaseUid).collection('accountSettings').doc(currentIgId).set(accountPayload, { merge: true })
+      );
+    }
+
+    await Promise.all(writes);
+    res.json({ success: true, savedAt: new Date().toISOString() });
+  } catch (error: any) {
+    res.status(500).json({ error: 'Failed to save settings', details: error.message });
+  }
+});
+
+app.get('/api/settings/export', verifyFirebaseToken, async (req: any, res) => {
+  const firebaseUid = req.firebaseUid;
+  try {
+    const userData = await getUserData(firebaseUid);
+    if (!userData || !userData.instagramUserId) {
+      return res.status(400).json({ error: 'Instagram account not connected' });
+    }
+    const currentIgId = String(userData.instagramUserId);
+    const [acctDoc, engDoc, rulesSnap, postsSnap, repliesSnap] = await Promise.all([
+      db.collection('users').doc(firebaseUid).collection('accountSettings').doc(currentIgId).get(),
+      db.collection('users').doc(firebaseUid).collection('engagementState').doc(currentIgId).get(),
+      db.collection('automationRules').where('userId', '==', firebaseUid).get(),
+      db.collection('scheduledPosts').where('userId', '==', firebaseUid).get(),
+      db.collection('replyHistory').where('userId', '==', firebaseUid).get()
+    ]);
+
+    const rules = rulesSnap.docs.map((d) => ({ id: d.id, ...d.data() })).filter((r: any) => String(r.instagramUserId || '') === currentIgId);
+    const scheduledPosts = postsSnap.docs.map((d) => ({ id: d.id, ...d.data() })).filter((p: any) => String(p.instagramUserId || '') === currentIgId);
+    const replyHistory = repliesSnap.docs.map((d) => ({ id: d.id, ...d.data() })).filter((r: any) => String(r.instagramUserId || '') === currentIgId).slice(0, 200);
+
+    res.json({
+      success: true,
+      exportedAt: new Date().toISOString(),
+      account: {
+        instagramUserId: currentIgId,
+        username: userData.instagramUsername || '',
+        authProvider: userData.instagramAuthProvider === 'instagram' ? 'instagram' : 'facebook'
+      },
+      settings: acctDoc.exists ? acctDoc.data() : {},
+      brandVoice: engDoc.exists ? engDoc.data()?.brandVoice || {} : {},
+      stats: {
+        automationRulesCount: rules.length,
+        scheduledPostsCount: scheduledPosts.length,
+        replyHistoryExported: replyHistory.length
+      },
+      automationRules: rules,
+      scheduledPosts,
+      replyHistory
+    });
+  } catch (error: any) {
+    res.status(500).json({ error: 'Failed to export account data', details: error.message });
   }
 });
 

@@ -54,7 +54,7 @@ export async function fetchAiReplySuggestions(payload: {
   brandContext: string;
   businessName: string;
   mode: ReplyChannelMode;
-}): Promise<{ success: boolean; provider: string; suggestions: AiSuggestionOption[] }> {
+}): Promise<{ success: boolean; provider: string; fallbackReason?: string; suggestions: AiSuggestionOption[] }> {
   const headers = await getAuthHeaders();
   const res = await fetch('/api/engagement/ai-suggest', {
     method: 'POST',

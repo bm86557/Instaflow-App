@@ -1,4 +1,5 @@
 import React, { useState, useCallback, useEffect } from 'react';
+import { fetchWorkspaceSettings } from '../services/settingsService';
 import { motion, AnimatePresence } from 'motion/react';
 import { useDropzone } from 'react-dropzone';
 import {
@@ -72,6 +73,17 @@ export default function PostScheduler() {
 
   useEffect(() => {
     loadQueue();
+    fetchWorkspaceSettings()
+      .then((s) => {
+        if (typeof s?.automation?.defaultAutoPublish === 'boolean') {
+          setAutoPublish(s.automation.defaultAutoPublish);
+        }
+        const footer = s?.automation?.defaultCaptionFooter?.trim();
+        if (footer) {
+          setCaption((prev) => (prev.trim() ? prev : `\n\n${footer}`));
+        }
+      })
+      .catch(() => {});
   }, [loadQueue]);
 
   const onDrop = useCallback((acceptedFiles: File[]) => {

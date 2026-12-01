@@ -174,7 +174,14 @@ export async function toggleRule(ruleId: string): Promise<AutomationRule> {
 /**
  * Poll recent Instagram comments via Graph API (fallback when webhooks are unavailable)
  */
-export async function pollComments(): Promise<{ checkedMedia: number; checkedComments: number }> {
+export async function pollComments(): Promise<{
+  checkedMedia: number;
+  totalComments?: number;
+  checkedComments: number;
+  repliedCount?: number;
+  alreadyRepliedCount?: number;
+  skipped?: string;
+}> {
   const token = await getAuthToken();
   const response = await fetch(`${API_BASE}/poll-comments`, {
     method: 'POST',

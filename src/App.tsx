@@ -11,6 +11,7 @@ import EngagementGrid from './components/EngagementGrid';
 import AnalyticsDetailed from './components/AnalyticsDetailed';
 import NotificationsCenter from './components/NotificationsCenter';
 import SecurityCenter from './components/SecurityCenter';
+import SettingsCenter from './components/SettingsCenter';
 import HelpCenter from './components/HelpCenter';
 import Onboarding from './components/Onboarding';
 import Auth from './components/Auth';
@@ -90,7 +91,7 @@ export default function App() {
       case 'notifications': return <NotificationsCenter />;
       case 'security': return <SecurityCenter />;
       case 'help': return <HelpCenter />;
-      case 'settings': return <div className="p-12 text-center text-neutral-500">Settings Page Placeholder</div>;
+      case 'settings': return <SettingsCenter onDisconnect={() => setIsConnected(false)} />;
       default: return <Dashboard />;
     }
   };

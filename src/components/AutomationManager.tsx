@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { fetchWorkspaceSettings } from '../services/settingsService';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   Plus, 
@@ -36,6 +37,17 @@ export default function AutomationManager() {
     type: 'COMMENT',
     targetMediaId: ''
   });
+  const [defaultReplyMode, setDefaultReplyMode] = useState<'COMMENT' | 'MESSAGE' | 'ALL'>('COMMENT');
+  const [defaultDailyLimit, setDefaultDailyLimit] = useState<number>(0);
+
+  useEffect(() => {
+    fetchWorkspaceSettings()
+      .then((s) => {
+        if (s?.automation?.defaultReplyMode) setDefaultReplyMode(s.automation.defaultReplyMode);
+        if (typeof s?.automation?.defaultDailyLimit === 'number') setDefaultDailyLimit(s.automation.defaultDailyLimit);
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     loadRules();
@@ -87,6 +99,7 @@ export default function AutomationManager() {
       dmMessage: needsDm ? newRule.dmMessage : null,
       narration: newRule.narration.trim() ? newRule.narration.trim() : null,
       type: newRule.type as any,
+      dailyLimit: defaultDailyLimit,
       targetMediaId: selectedPost ? selectedPost.id : null,
       targetMediaCaption: selectedPost?.caption || null,
       targetMediaUrl: selectedPost ? (selectedPost.thumbnail_url || selectedPost.media_url || null) : null
@@ -115,7 +128,7 @@ export default function AutomationManager() {
       reply: '',
       dmMessage: '',
       narration: '',
-      type: 'COMMENT',
+      type: defaultReplyMode,
       targetMediaId: postId || ''
     });
     setIsAdding(true);
@@ -157,7 +170,16 @@ export default function AutomationManager() {
       setIsPolling(true);
       setPollStatus(null);
       const res = await automationService.pollComments();
-      setPollStatus(`Checked ${res.checkedComments} recent comments across ${res.checkedMedia} posts.`);
+      if (res.skipped) {
+        setPollStatus(res.skipped);
+      } else {
+        const total = res.totalComments ?? res.checkedComments;
+        const already = res.alreadyRepliedCount ?? 0;
+        const replied = res.repliedCount ?? 0;
+        setPollStatus(
+          `Scanned ${total} comment${total === 1 ? '' : 's'} across ${res.checkedMedia} post${res.checkedMedia === 1 ? '' : 's'} — ${res.checkedComments} unreplied evaluated, ${replied} auto-repl${replied === 1 ? 'y' : 'ies'} sent${already > 0 ? ` (${already} already replied)` : ''}.`
+        );
+      }
       await loadRules();
     } catch (err: any) {
       setPollStatus('Check failed: ' + err.message);

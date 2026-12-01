@@ -102,6 +102,7 @@ const EngagementCommentCard = React.memo(function EngagementCommentCard({
   const [tone, setTone] = useState<ReplyTone>(brandVoice.defaultTone || 'friendly');
   const [suggestions, setSuggestions] = useState<AiSuggestionOption[]>([]);
   const [aiProvider, setAiProvider] = useState<string | null>(null);
+  const [aiFallbackReason, setAiFallbackReason] = useState<string | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [isModerating, setIsModerating] = useState(false);
@@ -126,7 +127,8 @@ const EngagementCommentCard = React.memo(function EngagementCommentCard({
       });
       setSuggestions(res.suggestions || []);
       setAiProvider(res.provider || null);
-      if (res.suggestions?.[0]?.text && !replyText.trim()) {
+      setAiFallbackReason(res.fallbackReason || null);
+      if (res.suggestions?.[0]?.text) {
         setReplyText(res.suggestions[0].text);
       }
     } catch (err: any) {
@@ -392,11 +394,16 @@ const EngagementCommentCard = React.memo(function EngagementCommentCard({
               {/* 3 AI Draft Chips */}
               {suggestions.length > 0 && (
                 <div className="space-y-1.5">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-300">
                       AI Drafts {aiProvider ? `(${aiProvider})` : ''} — click to insert
                     </span>
                   </div>
+                  {aiFallbackReason && (
+                    <p className="text-[10px] text-amber-300/80 leading-snug">
+                      Live AI fallback: {aiFallbackReason}
+                    </p>
+                  )}
                   <div className="space-y-1.5">
                     {suggestions.map((sug, idx) => (
                       <button
