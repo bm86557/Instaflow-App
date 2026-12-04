@@ -6,21 +6,23 @@ import { getAuth, createUserWithEmailAndPassword,
          onAuthStateChanged, 
          sendPasswordResetEmail} from "firebase/auth";
 
-// Your web app's Firebase configuration
-// For Firebase JS SDK v7.20.0 and later, measurementId is optional
+// Your web app's Firebase configuration (loaded strictly from environment variables)
 const firebaseConfig = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
-  authDomain: "instaflow-aautomation.firebaseapp.com",
-  projectId: "instaflow-aautomation",
-  storageBucket: "instaflow-aautomation.firebasestorage.app",
-  messagingSenderId: "655022333170",
-  appId: "1:655022333170:web:b737d2ec71a7e22d12c46b",
-  measurementId: "G-VP8SVQS7V4"
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+  appId: import.meta.env.VITE_FIREBASE_APP_ID,
+  measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID
 };
 
 // Initialize Firebase
 const app = initializeApp(firebaseConfig);
-const analytics = getAnalytics(app);
+const analytics =
+  typeof window !== 'undefined' && firebaseConfig.measurementId
+    ? getAnalytics(app)
+    : null;
 
 // Initialize Firebase Authentication and export it
 export const auth = getAuth(app);
