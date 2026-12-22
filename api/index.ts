@@ -1,6 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import express from 'express';
 import cookieSession from 'cookie-session';
+import cors from 'cors';
 import dotenv from 'dotenv';
 import axios from 'axios';
 import { GoogleGenAI } from '@google/genai';
@@ -91,15 +92,15 @@ const verifyFirebaseToken = async (req: any, res: any, next: any) => {
   const idToken = authHeader.split('Bearer ')[1];
 
   try {
-    const decodedToken = await admin.auth().verifyIdToken(idToken);
+    const decodedToken = await admin.auth().verifyIdToken(idToken, true);
     req.firebaseUid = decodedToken.uid;
     req.userEmail = decodedToken.email;
     
     console.log('[Auth] Token verified for:', decodedToken.uid);
     next();
   } catch (error: any) {
-    console.error('[Auth] Token verification failed:', error.message);
-    return res.status(401).json({ error: 'Invalid token' });
+    console.error('[Auth] Token verification failed:', error.code || error.message);
+    return res.status(401).json({ error: 'Invalid or revoked token' });
   }
 };
 
@@ -110,12 +111,98 @@ const verifyFirebaseToken = async (req: any, res: any, next: any) => {
 // AES-256-GCM Vault helpers (inlined from cryptoService.ts)
 const VAULT_ENC_PREFIX = 'enc:v1:';
 
+function getSessionSecret(): string {
+  const secret = process.env.SESSION_SECRET?.trim();
+  if (secret) return secret;
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('SESSION_SECRET environment variable must be set in production.');
+  }
+  return 'instaflow-dev-session-secret';
+}
+
 function getVaultEncryptionKey(): Buffer {
   const secret =
     process.env.TOKEN_ENCRYPTION_KEY?.trim() ||
     process.env.SESSION_SECRET?.trim() ||
-    'instaflow-default-vault-key-change-in-prod';
+    (process.env.NODE_ENV === 'production' ? '' : 'instaflow-default-vault-key-change-in-prod');
+  if (!secret) {
+    throw new Error('TOKEN_ENCRYPTION_KEY or SESSION_SECRET must be set in production.');
+  }
   return crypto.createHash('sha256').update(secret).digest();
+}
+
+function timingSafeCompare(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function escapeHtml(value: string): string {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeJsonForScript(obj: unknown): string {
+  return JSON.stringify(obj).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026');
+}
+
+const OAUTH_STATE_TTL_MS = 15 * 60 * 1000;
+
+function signOAuthState(payload: { uid: string; redirectUri: string; nonce: string; iat: number }): string {
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', getSessionSecret()).update(encoded).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+function verifyOAuthState(state?: unknown): { uid: string; redirectUri: string; nonce: string; iat: number } | null {
+  if (typeof state !== 'string' || !state.includes('.')) return null;
+  const dotIdx = state.lastIndexOf('.');
+  const encoded = state.slice(0, dotIdx);
+  const sig = state.slice(dotIdx + 1);
+  if (!encoded || !sig) return null;
+  const expectedSig = crypto.createHmac('sha256', getSessionSecret()).update(encoded).digest('base64url');
+  if (!timingSafeCompare(sig, expectedSig)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    if (!parsed || typeof parsed.uid !== 'string' || typeof parsed.redirectUri !== 'string' || typeof parsed.iat !== 'number') {
+      return null;
+    }
+    if (Date.now() - parsed.iat > OAUTH_STATE_TTL_MS || parsed.iat > Date.now() + 60_000) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function verifyMetaWebhookSignature(req: any): boolean {
+  const signatureHeader = req.headers['x-hub-signature-256'];
+  if (typeof signatureHeader !== 'string' || !signatureHeader.startsWith('sha256=')) {
+    return false;
+  }
+  const rawBody: Buffer | undefined = req.rawBody;
+  if (!rawBody || !Buffer.isBuffer(rawBody)) {
+    return false;
+  }
+  const secrets = [
+    process.env.FACEBOOK_APP_SECRET?.trim(),
+    process.env.INSTAGRAM_APP_SECRET?.trim()
+  ].filter((s): s is string => Boolean(s));
+  if (secrets.length === 0) return false;
+
+  for (const secret of secrets) {
+    const expected = 'sha256=' + crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
+    if (timingSafeCompare(signatureHeader, expected)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isTokenEncrypted(value?: string | null): boolean {
@@ -386,19 +473,270 @@ const STOP_WORDS = new Set([
   'in', 'on', 'of', 'with', 'how', 'much', 'what', 'when', 'where', 'who', 'can', 'you', 'it', 'a', 'an'
 ]);
 
-async function findMatchingRuleWithNarration(text: string, rules: any[]): Promise<{ rule: any; matchType: 'exact' | 'semantic' } | null> {
+function parseAutomationAiJson(raw: string): any | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      try {
+        return JSON.parse(cleaned.slice(start, end + 1));
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+function normalizeAiStringArray(value: any, maxCount: number, maxLen: number): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim().slice(0, maxLen);
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
+function buildVercelAutomationFallback(input: {
+  keyword: string;
+  narration?: string | null;
+  type: 'COMMENT' | 'MESSAGE' | 'ALL';
+  tone?: string;
+}) {
+  const kw = input.keyword.trim();
+  const kwLower = kw.toLowerCase();
+  const existingNarration = input.narration?.trim();
+
+  let narration =
+    existingNarration ||
+    `Match if the user asks about "${kw}", requests related details, or uses similar phrasing in English or local languages.`;
+  let exampleTriggers = [
+    `${kw} please?`,
+    `Can you share more about ${kw}?`,
+    `Interested in ${kw}!`,
+    `Details about ${kw}?`
+  ];
+  let commentReplies: string[];
+  let dmMessages: string[];
+
+  if (/\b(price|cost|rate|fee|pricing|budget)\b/.test(kwLower)) {
+    if (!existingNarration) {
+      narration =
+        'Match if the user asks about cost, pricing, rates, fees, discounts, or how much this product/service costs (including phrases like "how much" or "kitne ka hai").';
+    }
+    exampleTriggers = ['How much is this?', 'Price please?', 'What is the cost?', 'Kitne ka hai?'];
+    commentReplies = [
+      'Just sent you the full price & details in your DM! 📩✨',
+      'Check your inbox! We just messaged you all the pricing info 😊',
+      'Thanks for asking! Sent the price & link straight to your DM 🙌'
+    ];
+    dmMessages = [
+      'Hey there! 👋 Thanks for asking about the price! Here are the full details & link: [PRICE / LINK]. Let me know if you have any questions!',
+      'Hi! 😊 Here is the pricing info you requested: [PRICE]. You can check everything out here: [LINK] ✨',
+      'Hey! 🙌 Appreciate your interest! Current price is [PRICE] — grab full details here: [LINK]. Reply here if you need help ordering!'
+    ];
+  } else if (/\b(link|shop|buy|order|website|store)\b/.test(kwLower)) {
+    if (!existingNarration) {
+      narration =
+        'Match if the user asks for the product link, where to buy, how to order, or the website/shop URL.';
+    }
+    exampleTriggers = ['Link please!', 'Where can I buy this?', 'How do I order?', 'Send link'];
+    commentReplies = [
+      'Just sent the direct link to your DM! 📩✨',
+      'Check your inbox — the link is waiting for you! 🙌',
+      'Sent you the link right now! Let us know if you need any help 😊'
+    ];
+    dmMessages = [
+      'Hey! 👋 Here is the direct link you asked for: [LINK]. Let me know if you need any help!',
+      'Hi there! ✨ You can check it out and order directly here: [LINK] 🙌',
+      'Thanks for reaching out! 😊 Here is the link: [LINK]. Reply anytime if you have questions!'
+    ];
+  } else {
+    const dmHint = input.type === 'ALL' ? ' Check your DM!' : '';
+    commentReplies = [
+      `Thanks for commenting about ${kw}!${dmHint} ✨`,
+      `Appreciate you reaching out! Just shared the ${kw} details with you 🙌`,
+      `Got you covered on ${kw}!${dmHint} 😊`
+    ];
+    dmMessages = [
+      `Hey! 👋 Thanks for asking about ${kw}. Here are all the details you need: [DETAILS / LINK]. Let me know if you have any questions!`,
+      `Hi there! 😊 Here is everything regarding ${kw}: [DETAILS / LINK]. Happy to help if you need anything else!`,
+      `Thanks for reaching out about ${kw}! ✨ Check out the full info here: [DETAILS / LINK].`
+    ];
+  }
+
+  return {
+    narration,
+    exampleTriggers,
+    commentReplies: input.type === 'MESSAGE' ? [] : commentReplies,
+    dmMessages: input.type === 'COMMENT' ? [] : dmMessages,
+    provider: 'fallback' as const
+  };
+}
+
+async function generateAutomationSuggestionsVercel(input: {
+  keyword: string;
+  narration?: string | null;
+  type: 'COMMENT' | 'MESSAGE' | 'ALL';
+  mode?: 'all' | 'narration' | 'messages';
+  tone?: 'friendly' | 'professional' | 'sales' | 'supportive';
+  postCaption?: string | null;
+}) {
+  const keyword = (input.keyword || '').trim();
+  const existingNarration = (input.narration || '').trim();
+  const type = input.type || 'ALL';
+  const mode = input.mode || 'all';
+  const tone = input.tone || 'friendly';
+  const postCaption = (input.postCaption || '').trim().slice(0, 400);
+
+  const systemInstruction =
+    'You are an expert Instagram automation copywriter and intent designer for InstaFlow. ' +
+    'Given a trigger keyword, optional existing semantic narration, trigger type, tone, and optional Instagram post caption, ' +
+    'you generate: ' +
+    '(1) a concise, clear semantic narration describing what user intents/paraphrases should trigger this rule (supporting English and common multilingual/Roman Urdu/Hinglish equivalents when natural), ' +
+    '(2) 4 short realistic example Instagram comments that would match this rule, ' +
+    '(3) 3 distinct public comment auto-reply suggestions (each <= 140 characters; if trigger type is ALL, naturally prompt the user to check their DM), ' +
+    '(4) 3 distinct private DM message suggestions (each <= 380 characters; helpful, natural, using clean placeholders like [LINK] or [PRICE] only when appropriate). ' +
+    'Return ONLY valid JSON matching this exact schema: ' +
+    '{"narration": string, "exampleTriggers": string[], "commentReplies": string[], "dmMessages": string[]}.';
+
+  const userPayload = {
+    keyword,
+    existingNarration: existingNarration || null,
+    triggerType: type,
+    requestedMode: mode,
+    tone,
+    postCaption: postCaption || null
+  };
+  const fullPrompt = `${systemInstruction}\n\nInput:\n${JSON.stringify(userPayload)}`;
+
+  const geminiClient = getGeminiClient();
+  if (geminiClient) {
+    const models = await getAvailableVercelGeminiModels(geminiClient);
+    for (const model of models) {
+      try {
+        const response = await geminiClient.models.generateContent({
+          model,
+          contents: fullPrompt,
+          config: { temperature: 0.7, responseMimeType: 'application/json' }
+        });
+        const parsed = parseAutomationAiJson(response.text || '');
+        if (parsed && (parsed.narration || parsed.commentReplies || parsed.dmMessages)) {
+          const fallback = buildVercelAutomationFallback(input);
+          const narration =
+            typeof parsed.narration === 'string' && parsed.narration.trim()
+              ? parsed.narration.trim().slice(0, 320)
+              : fallback.narration;
+          const exampleTriggers = normalizeAiStringArray(parsed.exampleTriggers, 5, 100);
+          const commentReplies =
+            type === 'MESSAGE' ? [] : normalizeAiStringArray(parsed.commentReplies, 3, 200);
+          const dmMessages =
+            type === 'COMMENT' ? [] : normalizeAiStringArray(parsed.dmMessages, 3, 500);
+          return {
+            narration,
+            exampleTriggers: exampleTriggers.length > 0 ? exampleTriggers : fallback.exampleTriggers,
+            commentReplies: commentReplies.length > 0 ? commentReplies : fallback.commentReplies,
+            dmMessages: dmMessages.length > 0 ? dmMessages : fallback.dmMessages,
+            provider: 'gemini' as const,
+            model
+          };
+        }
+      } catch (err: any) {
+        console.warn(`[Automation AI] Gemini (${model}) suggestion failed:`, err.message);
+      }
+    }
+  }
+
+  const openaiClient = getOpenAIClient();
+  if (openaiClient) {
+    try {
+      const completion = await openaiClient.chat.completions.create({
+        model: 'gpt-4o-mini',
+        temperature: 0.7,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: systemInstruction },
+          { role: 'user', content: JSON.stringify(userPayload) }
+        ]
+      });
+      const parsed = parseAutomationAiJson(completion.choices[0]?.message?.content || '');
+      if (parsed && (parsed.narration || parsed.commentReplies || parsed.dmMessages)) {
+        const fallback = buildVercelAutomationFallback(input);
+        const narration =
+          typeof parsed.narration === 'string' && parsed.narration.trim()
+            ? parsed.narration.trim().slice(0, 320)
+            : fallback.narration;
+        const exampleTriggers = normalizeAiStringArray(parsed.exampleTriggers, 5, 100);
+        const commentReplies =
+          type === 'MESSAGE' ? [] : normalizeAiStringArray(parsed.commentReplies, 3, 200);
+        const dmMessages =
+          type === 'COMMENT' ? [] : normalizeAiStringArray(parsed.dmMessages, 3, 500);
+        return {
+          narration,
+          exampleTriggers: exampleTriggers.length > 0 ? exampleTriggers : fallback.exampleTriggers,
+          commentReplies: commentReplies.length > 0 ? commentReplies : fallback.commentReplies,
+          dmMessages: dmMessages.length > 0 ? dmMessages : fallback.dmMessages,
+          provider: 'openai' as const,
+          model: 'gpt-4o-mini'
+        };
+      }
+    } catch (err: any) {
+      console.warn('[Automation AI] OpenAI suggestion failed:', err.message);
+    }
+  }
+
+  return buildVercelAutomationFallback(input);
+}
+
+async function evaluateSemanticMatchVercel(
+  text: string,
+  rules: any[],
+  options?: { threshold?: number; forceSemantic?: boolean }
+): Promise<{
+  matched: boolean;
+  rule: any | null;
+  matchType: 'exact' | 'semantic' | 'none';
+  confidence: number;
+  reason: string;
+  provider: 'exact' | 'gemini' | 'openai' | 'fallback' | 'none';
+  model?: string;
+}> {
   const textLower = (text || '').toLowerCase().trim();
-  if (!textLower || rules.length === 0) return null;
+  if (!textLower || rules.length === 0) {
+    return { matched: false, rule: null, matchType: 'none', confidence: 0, reason: 'Empty message or no candidate rules.', provider: 'none' };
+  }
 
   for (const rule of rules) {
     const keyword = typeof rule.keyword === 'string' ? rule.keyword.toLowerCase().trim() : '';
     if (keyword && textLower.includes(keyword)) {
-      return { rule, matchType: 'exact' };
+      return {
+        matched: true,
+        rule,
+        matchType: 'exact',
+        confidence: 1.0,
+        reason: `Exact keyword "${rule.keyword}" found in message.`,
+        provider: 'exact'
+      };
     }
   }
 
-  if (process.env.SEMANTIC_MATCHING_ENABLED === 'false') return null;
-  const threshold = Number(process.env.SEMANTIC_THRESHOLD) || 0.75;
+  if (!options?.forceSemantic && process.env.SEMANTIC_MATCHING_ENABLED === 'false') {
+    return { matched: false, rule: null, matchType: 'none', confidence: 0, reason: 'Semantic matching is disabled.', provider: 'none' };
+  }
+
+  const threshold = options?.threshold ?? (Number(process.env.SEMANTIC_THRESHOLD) || 0.75);
   const ruleSummaries = rules.map((r, idx) => ({
     index: idx,
     ruleId: r.ruleId,
@@ -406,29 +744,50 @@ async function findMatchingRuleWithNarration(text: string, rules: any[]): Promis
     narration: r.narration || `User is asking about or referring to "${r.keyword}"`
   }));
 
+  const semanticSystemPrompt =
+    'You match an Instagram user comment or DM to automation rules by semantic meaning and intent. ' +
+    'Support English as well as informal phrasing, typos, and multilingual / Roman Urdu / Hinglish expressions ' +
+    '(for example, "kitne ka hai", "rate kya hai", "how much", "cost?" all match a "price" rule). ' +
+    'Return ONLY valid JSON: {"matchedRuleId": string | null, "confidence": number, "reason": string}. ' +
+    'Confidence must be between 0 and 1. Return matchedRuleId: null if no rule truly matches the user intent.';
+
   const geminiClient = getGeminiClient();
   if (geminiClient) {
-    try {
-      const prompt =
-        'You match an Instagram user comment/DM to automation rules by semantic meaning and intent. ' +
-        'Return ONLY valid JSON: {"matchedRuleId": string | null, "confidence": number}. ' +
-        'Match if the user message has the same meaning or intent as the rule keyword or narration.\n\n' +
-        JSON.stringify({ message: text, rules: ruleSummaries });
-      const response = await geminiClient.models.generateContent({
-        model: process.env.GEMINI_MODEL?.trim() || 'gemini-3.8-flash',
-        contents: prompt,
-        config: { temperature: 0, responseMimeType: 'application/json' }
-      });
-      const raw = response.text;
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed.matchedRuleId && (typeof parsed.confidence !== 'number' || parsed.confidence >= threshold)) {
-          const found = rules.find((r) => r.ruleId === parsed.matchedRuleId);
-          if (found) return { rule: found, matchType: 'semantic' };
+    const models = await getAvailableVercelGeminiModels(geminiClient);
+    const prompt = `${semanticSystemPrompt}\n\n${JSON.stringify({ message: text, rules: ruleSummaries })}`;
+    for (const model of models) {
+      try {
+        const response = await geminiClient.models.generateContent({
+          model,
+          contents: prompt,
+          config: { temperature: 0, responseMimeType: 'application/json' }
+        });
+        const parsed = parseAutomationAiJson(response.text || '');
+        if (parsed && typeof parsed === 'object') {
+          const confidence =
+            typeof parsed.confidence === 'number'
+              ? Math.max(0, Math.min(1, parsed.confidence))
+              : parsed.matchedRuleId
+              ? 0.85
+              : 0;
+          const reason =
+            typeof parsed.reason === 'string' && parsed.reason.trim()
+              ? parsed.reason.trim()
+              : parsed.matchedRuleId
+              ? 'Semantic intent matched rule narration.'
+              : 'Message intent does not match the rule.';
+
+          if (parsed.matchedRuleId && confidence >= threshold) {
+            const found = rules.find((r) => r.ruleId === parsed.matchedRuleId);
+            if (found) {
+              return { matched: true, rule: found, matchType: 'semantic', confidence, reason, provider: 'gemini', model };
+            }
+          }
+          return { matched: false, rule: null, matchType: 'none', confidence, reason, provider: 'gemini', model };
         }
+      } catch (err: any) {
+        console.warn(`[AutoReply] Gemini (${model}) semantic match failed:`, err.message);
       }
-    } catch (err: any) {
-      console.warn('[AutoReply] Gemini semantic match failed, trying fallback:', err.message);
     }
   }
 
@@ -440,26 +799,35 @@ async function findMatchingRuleWithNarration(text: string, rules: any[]): Promis
         temperature: 0,
         response_format: { type: 'json_object' },
         messages: [
-          {
-            role: 'system',
-            content:
-              'You match an Instagram user comment/DM to automation rules by semantic meaning and intent. ' +
-              'Return JSON: {"matchedRuleId": string | null, "confidence": number}. ' +
-              'Match if the user message has the same meaning or intent as the rule keyword or narration.'
-          },
+          { role: 'system', content: semanticSystemPrompt },
           { role: 'user', content: JSON.stringify({ message: text, rules: ruleSummaries }) }
         ]
       });
-      const raw = completion.choices[0]?.message?.content;
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed.matchedRuleId && (typeof parsed.confidence !== 'number' || parsed.confidence >= threshold)) {
+      const parsed = parseAutomationAiJson(completion.choices[0]?.message?.content || '');
+      if (parsed && typeof parsed === 'object') {
+        const confidence =
+          typeof parsed.confidence === 'number'
+            ? Math.max(0, Math.min(1, parsed.confidence))
+            : parsed.matchedRuleId
+            ? 0.85
+            : 0;
+        const reason =
+          typeof parsed.reason === 'string' && parsed.reason.trim()
+            ? parsed.reason.trim()
+            : parsed.matchedRuleId
+            ? 'Semantic intent matched rule narration.'
+            : 'Message intent does not match the rule.';
+
+        if (parsed.matchedRuleId && confidence >= threshold) {
           const found = rules.find((r) => r.ruleId === parsed.matchedRuleId);
-          if (found) return { rule: found, matchType: 'semantic' };
+          if (found) {
+            return { matched: true, rule: found, matchType: 'semantic', confidence, reason, provider: 'openai', model: 'gpt-4o-mini' };
+          }
         }
+        return { matched: false, rule: null, matchType: 'none', confidence, reason, provider: 'openai', model: 'gpt-4o-mini' };
       }
     } catch (err: any) {
-      console.warn('[AutoReply] OpenAI semantic match failed, using narration/similarity fallback:', err.message);
+      console.warn('[AutoReply] OpenAI semantic match failed, using fallback:', err.message);
     }
   }
 
@@ -477,17 +845,43 @@ async function findMatchingRuleWithNarration(text: string, rules: any[]): Promis
           .split(/\s+/)
           .filter((w: string) => w.length >= 3 && !STOP_WORDS.has(w))
       );
-      if (commentWords.some((w: string) => narrationWords.has(w))) {
-        return { rule, matchType: 'semantic' };
+      const overlappingWord = commentWords.find((w: string) => narrationWords.has(w));
+      if (overlappingWord) {
+        return {
+          matched: true,
+          rule,
+          matchType: 'semantic',
+          confidence: 0.78,
+          reason: `Matched narration term "${overlappingWord}" (offline fallback).`,
+          provider: 'fallback'
+        };
       }
     }
 
     const keyword = typeof rule.keyword === 'string' ? rule.keyword.toLowerCase().trim() : '';
-    if (keyword && stringSimilarity.compareTwoStrings(textLower, keyword) >= 0.6) {
-      return { rule, matchType: 'semantic' };
+    if (keyword) {
+      const score = stringSimilarity.compareTwoStrings(textLower, keyword);
+      if (score >= 0.6) {
+        return {
+          matched: true,
+          rule,
+          matchType: 'semantic',
+          confidence: Number(score.toFixed(2)),
+          reason: `Message closely resembles keyword "${rule.keyword}".`,
+          provider: 'fallback'
+        };
+      }
     }
   }
 
+  return { matched: false, rule: null, matchType: 'none', confidence: 0, reason: 'No keyword or semantic match found.', provider: 'fallback' };
+}
+
+async function findMatchingRuleWithNarration(text: string, rules: any[]): Promise<{ rule: any; matchType: 'exact' | 'semantic'; confidence: number } | null> {
+  const result = await evaluateSemanticMatchVercel(text, rules);
+  if (result.matched && result.rule && (result.matchType === 'exact' || result.matchType === 'semantic')) {
+    return { rule: result.rule, matchType: result.matchType, confidence: result.confidence };
+  }
   return null;
 }
 
@@ -758,6 +1152,8 @@ async function processComment(instagramUserId: string, commentData: any) {
         dmStatus: dmResult ? (dmResult.success ? 'sent' : 'failed') : null,
         dmError: dmResult && !dmResult.success ? dmResult.error || null : null,
         triggerKeyword: matchedRule.keyword,
+        matchType: matchResult?.matchType || 'exact',
+        matchConfidence: matchResult?.confidence ?? 1,
         originalComment: commentText,
         originalCommenter: commenterUsername,
         originalCommenterId: commenterId,
@@ -783,6 +1179,8 @@ async function processComment(instagramUserId: string, commentData: any) {
         instagramCommentId: commentId,
         instagramReplyId: null,
         triggerKeyword: matchedRule.keyword,
+        matchType: matchResult?.matchType || 'exact',
+        matchConfidence: matchResult?.confidence ?? 1,
         originalComment: commentText,
         originalCommenter: commenterUsername,
         originalCommenterId: commenterId,
@@ -923,21 +1321,18 @@ function isLocalHost(host?: string | null): boolean {
 }
 
 function resolvePublicAppUrl(req: express.Request): string {
+  const host = req.get('host');
   const forwardedProto = req.get('x-forwarded-proto')?.split(',')[0]?.trim();
   const forwardedHost = req.get('x-forwarded-host')?.split(',')[0]?.trim() || req.get('x-forwarded-server')?.split(',')[0]?.trim();
-  const host = req.get('host');
-  const resolvedHost = forwardedHost || host || 'localhost:3000';
-  const protocol = forwardedProto || req.protocol || 'http';
+  const resolvedHost = host || forwardedHost || 'localhost:3000';
+  const protocol = forwardedProto === 'https' || req.protocol === 'https' ? 'https' : 'http';
 
   // Always use the local origin when running on localhost so a production APP_URL in .env doesn't hijack local OAuth
   if (isLocalHost(resolvedHost)) {
     return `${protocol}://${resolvedHost}`.replace(/\/+$/, '');
   }
 
-  if (forwardedProto && forwardedHost) {
-    return `${forwardedProto}://${forwardedHost}`.replace(/\/+$/, '');
-  }
-
+  // In non-local environments, prefer configured APP_URL to prevent X-Forwarded-Host spoofing
   const configuredAppUrl = process.env.APP_URL?.trim().replace(/\/+$/, '');
   if (configuredAppUrl && configuredAppUrl !== 'http://localhost:3000' && configuredAppUrl !== 'http://127.0.0.1:3000') {
     return configuredAppUrl;
@@ -946,18 +1341,22 @@ function resolvePublicAppUrl(req: express.Request): string {
   return `${protocol}://${resolvedHost}`.replace(/\/+$/, '');
 }
 
-function errorPage(code: string, message: string) {
+function errorPage(code: string, message: string, targetOrigin?: string) {
+  const safeMessage = escapeHtml(message);
+  const payload = safeJsonForScript({ type: 'INSTAGRAM_AUTH_ERROR', code, message });
+  const originLiteral = safeJsonForScript(targetOrigin || (process.env.APP_URL?.trim().replace(/\/+$/, '') || ''));
   return `
     <html>
       <body style="font-family: sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; background: #0f172a; color: white; padding: 2rem; text-align: center;">
         <script>
           if (window.opener) {
-            window.opener.postMessage({ type: 'INSTAGRAM_AUTH_ERROR', code: '${code}', message: \`${message}\` }, '*');
+            var targetOrigin = ${originLiteral} || window.location.origin;
+            window.opener.postMessage(${payload}, targetOrigin);
           }
         </script>
         <div style="max-width: 400px; padding: 2rem; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,0,0,0.2); border-radius: 2rem;">
           <h2 style="color: #ef4444;">Connection Failed</h2>
-          <p style="opacity: 0.6; font-size: 0.9rem; line-height: 1.6;">${message}</p>
+          <p style="opacity: 0.6; font-size: 0.9rem; line-height: 1.6;">${safeMessage}</p>
           <button onclick="window.close()" style="margin-top: 1.5rem; background: #ef4444; color: white; border: none; padding: 0.6rem 1.5rem; border-radius: 0.8rem; font-weight: bold; cursor: pointer;">Close Window</button>
         </div>
       </body>
@@ -965,26 +1364,126 @@ function errorPage(code: string, message: string) {
   `;
 }
 
+function successPage(title: string, targetOrigin?: string) {
+  const safeTitle = escapeHtml(title);
+  const payload = safeJsonForScript({ type: 'INSTAGRAM_AUTH_SUCCESS' });
+  const originLiteral = safeJsonForScript(targetOrigin || (process.env.APP_URL?.trim().replace(/\/+$/, '') || ''));
+  return `
+    <html>
+      <body style="font-family: sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; background: #0f172a; color: white;">
+        <script>
+          if (window.opener) {
+            var targetOrigin = ${originLiteral} || window.location.origin;
+            window.opener.postMessage(${payload}, targetOrigin);
+            window.close();
+          } else {
+            window.location.href = '/';
+          }
+        </script>
+        <div style="text-align: center;">
+          <h2 style="color: #6366f1;">${safeTitle}</h2>
+          <p style="opacity: 0.6;">This window will close automatically.</p>
+        </div>
+      </body>
+    </html>
+  `;
+}
+
+// Lightweight in-memory rate limiter for API abuse protection
+function createRateLimiter(windowMs: number, maxRequests: number) {
+  const hits = new Map<string, { count: number; resetAt: number }>();
+  return (req: any, res: any, next: any) => {
+    const key = String(req.firebaseUid || req.ip || req.headers['x-forwarded-for'] || 'unknown');
+    const now = Date.now();
+    const entry = hits.get(key);
+    if (!entry || now > entry.resetAt) {
+      hits.set(key, { count: 1, resetAt: now + windowMs });
+      if (hits.size > 5000) {
+        for (const [k, v] of hits) {
+          if (now > v.resetAt) hits.delete(k);
+        }
+      }
+      return next();
+    }
+    entry.count += 1;
+    if (entry.count > maxRequests) {
+      return res.status(429).json({ error: 'Too many requests. Please try again shortly.' });
+    }
+    return next();
+  };
+}
+
 // ============================================================================
 // EXPRESS APP SETUP WITH ALL ROUTES INLINED
 // ============================================================================
 
 const app = express();
+app.disable('x-powered-by');
 app.set('trust proxy', true);
 
-// Middleware
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+// Security headers for all API responses
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (process.env.NODE_ENV === 'production') {
+    res.setHeader('Strict-Transport-Security', 'max-age=63072000; includeSubDomains; preload');
+  }
+  if (req.path.startsWith('/api/')) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+  }
+  next();
+});
+
+// Explicit CORS allowlist
+const allowedOrigins = new Set<string>(
+  [
+    process.env.APP_URL?.trim().replace(/\/+$/, ''),
+    ...(process.env.ALLOWED_ORIGINS?.split(',').map((o) => o.trim().replace(/\/+$/, '')) || []),
+    ...(process.env.NODE_ENV !== 'production'
+      ? ['http://localhost:3000', 'http://localhost:5173', 'http://127.0.0.1:3000', 'http://127.0.0.1:5173']
+      : [])
+  ].filter((o): o is string => Boolean(o))
+);
+
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      if (!origin || allowedOrigins.has(origin.replace(/\/+$/, ''))) {
+        return callback(null, true);
+      }
+      return callback(null, false);
+    },
+    credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization']
+  })
+);
+
+// Middleware (capture rawBody for webhook HMAC verification & enforce body size limit)
+app.use(
+  express.json({
+    limit: '1mb',
+    verify: (req: any, _res, buf) => {
+      req.rawBody = buf;
+    }
+  })
+);
+app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 app.use(
   cookieSession({
     name: 'instaflow.sid',
-    keys: [process.env.SESSION_SECRET || 'instaflow-secret-123'],
+    keys: [getSessionSecret()],
     secure: process.env.NODE_ENV === 'production',
-    sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
+    sameSite: 'lax',
     httpOnly: true,
     maxAge: 7 * 24 * 60 * 60 * 1000,
   })
 );
+
+const aiRateLimiter = createRateLimiter(60_000, 30);
 
 // ============================================================================
 // AUTH ROUTES (inlined from routes/auth.routes.ts)
@@ -1027,7 +1526,16 @@ app.get('/api/auth/instagram/url', verifyFirebaseToken, (req: any, res) => {
     'business_management'
   ].join(',');
 
-  const authUrl = `https://www.facebook.com/v19.0/dialog/oauth?client_id=${FACEBOOK_APP_ID}&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&scope=${scope}&response_type=code&auth_type=rerequest`;
+  const stateNonce = crypto.randomBytes(16).toString('hex');
+  (req.session as any).oauthStateNonce = stateNonce;
+  const state = signOAuthState({
+    uid: firebaseUid,
+    redirectUri: REDIRECT_URI,
+    nonce: stateNonce,
+    iat: Date.now()
+  });
+
+  const authUrl = `https://www.facebook.com/v19.0/dialog/oauth?client_id=${FACEBOOK_APP_ID}&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&scope=${scope}&response_type=code&auth_type=rerequest&state=${encodeURIComponent(state)}`;
 
   console.log('[Auth URL] Generated OAuth URL');
   res.json({ url: authUrl });
@@ -1035,17 +1543,29 @@ app.get('/api/auth/instagram/url', verifyFirebaseToken, (req: any, res) => {
 
 // Instagram OAuth Callback
 app.get('/api/auth/instagram/callback', async (req, res) => {
-  const { code } = req.query;
+  const { code, state } = req.query;
   const FACEBOOK_APP_ID = process.env.FACEBOOK_APP_ID;
   const FACEBOOK_APP_SECRET = process.env.FACEBOOK_APP_SECRET;
 
+  const verifiedState = verifyOAuthState(state);
   const APP_URL = (req.session as any).appUrl || resolvePublicAppUrl(req);
   const authBasePath = process.env.AUTH_BASE_PATH || '/auth';
-  const REDIRECT_URI = `${APP_URL}${authBasePath}/instagram/callback`;
+  const REDIRECT_URI = verifiedState?.redirectUri || `${APP_URL}${authBasePath}/instagram/callback`;
 
   if (!code) {
-    return res.status(400).send('No code provided');
+    return res.status(400).send(errorPage('NO_CODE', 'No authorization code provided.', APP_URL));
   }
+
+  if (!verifiedState) {
+    return res.status(400).send(errorPage('INVALID_STATE', 'Invalid or expired OAuth state. Please try connecting again.', APP_URL));
+  }
+
+  const sessionUid = (req.session as any).firebaseUid;
+  const sessionNonce = (req.session as any).oauthStateNonce;
+  if ((sessionUid && sessionUid !== verifiedState.uid) || (sessionNonce && sessionNonce !== verifiedState.nonce)) {
+    return res.status(403).send(errorPage('STATE_MISMATCH', 'OAuth session mismatch. Please try connecting again.', APP_URL));
+  }
+  delete (req.session as any).oauthStateNonce;
 
   try {
     const tokenResponse = await axios.get('https://graph.facebook.com/v19.0/oauth/access_token', {
@@ -1075,33 +1595,32 @@ app.get('/api/auth/instagram/callback', async (req, res) => {
     console.log('[OAuth Callback] Got long-lived access token. expires_in:', tokenExpiresInSeconds);
 
     const meResponse = await axios.get('https://graph.facebook.com/v19.0/me/accounts', {
-      params: { access_token: userAccessToken, fields: 'instagram_business_account,name,access_token' }
+      params: { fields: 'instagram_business_account,name,access_token' },
+      headers: { Authorization: `Bearer ${userAccessToken}` }
     });
 
     const pages = meResponse.data.data;
 
     if (!pages || pages.length === 0) {
-      return res.send(errorPage('NO_PAGES', 'No Facebook Pages found. You need a Page to manage Instagram automations.'));
+      return res.send(errorPage('NO_PAGES', 'No Facebook Pages found. You need a Page to manage Instagram automations.', APP_URL));
     }
 
     const connectedAccount = pages.find((p: any) => p.instagram_business_account);
 
     if (!connectedAccount) {
-      return res.send(errorPage('NO_INSTAGRAM_LINK', 'Your Facebook Page is not linked to an Instagram Business account.'));
+      return res.send(errorPage('NO_INSTAGRAM_LINK', 'Your Facebook Page is not linked to an Instagram Business account.', APP_URL));
     }
 
     const instagramUserId = connectedAccount.instagram_business_account.id;
-    const firebaseUid = (req.session as any).firebaseUid;
+    const firebaseUid = verifiedState.uid;
 
     if (!firebaseUid) {
-      return res.send(errorPage('SESSION_ERROR', 'Session expired. Please try connecting again.'));
+      return res.send(errorPage('SESSION_ERROR', 'Session expired. Please try connecting again.', APP_URL));
     }
 
     const profileResponse = await axios.get(`https://graph.facebook.com/v19.0/${instagramUserId}`, {
-      params: {
-        fields: 'username,profile_picture_url',
-        access_token: userAccessToken
-      }
+      params: { fields: 'username,profile_picture_url' },
+      headers: { Authorization: `Bearer ${userAccessToken}` }
     });
 
     const instagramProfile = {
@@ -1120,30 +1639,13 @@ app.get('/api/auth/instagram/callback', async (req, res) => {
     const saved = await saveInstagramConnection(firebaseUid, userAccessToken, instagramUserId, tokenMeta, instagramProfile);
 
     if (!saved) {
-      return res.send(errorPage('SAVE_ERROR', 'Failed to save Instagram connection.'));
+      return res.send(errorPage('SAVE_ERROR', 'Failed to save Instagram connection.', APP_URL));
     }
 
-    res.send(`
-      <html>
-        <body style="font-family: sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; background: #0f172a; color: white;">
-          <script>
-            if (window.opener) {
-              window.opener.postMessage({ type: 'INSTAGRAM_AUTH_SUCCESS' }, '*');
-              window.close();
-            } else {
-              window.location.href = '/';
-            }
-          </script>
-          <div style="text-align: center;">
-            <h2 style="color: #6366f1;">Authentication Successful!</h2>
-            <p style="opacity: 0.6;">This window will close automatically.</p>
-          </div>
-        </body>
-      </html>
-    `);
+    res.send(successPage('Authentication Successful!', APP_URL));
   } catch (error: any) {
-    console.error('OAuth Error:', error.response?.data || error.message);
-    res.send(errorPage('OAUTH_ERROR', error.response?.data?.error?.message || error.message));
+    console.error('OAuth Error:', error.response?.data?.error?.message || error.message);
+    res.send(errorPage('OAUTH_ERROR', error.response?.data?.error?.message || 'OAuth authentication failed.', APP_URL));
   }
 });
 
@@ -1169,7 +1671,14 @@ app.get('/api/auth/instagram-direct/url', verifyFirebaseToken, (req: any, res) =
   const APP_URL = resolvePublicAppUrl(req).replace(/\/+$/, '');
   (req.session as any).appUrl = APP_URL;
   const REDIRECT_URI = `${APP_URL}/api/auth/instagram-direct/callback`;
-  const state = Buffer.from(JSON.stringify({ uid: firebaseUid, redirectUri: REDIRECT_URI })).toString('base64url');
+  const stateNonce = crypto.randomBytes(16).toString('hex');
+  (req.session as any).oauthStateNonce = stateNonce;
+  const state = signOAuthState({
+    uid: firebaseUid,
+    redirectUri: REDIRECT_URI,
+    nonce: stateNonce,
+    iat: Date.now()
+  });
 
   const scope = [
     'instagram_business_basic',
@@ -1190,22 +1699,26 @@ app.get('/api/auth/instagram-direct/callback', async (req, res) => {
   const INSTAGRAM_APP_ID = process.env.INSTAGRAM_APP_ID?.trim();
   const INSTAGRAM_APP_SECRET = process.env.INSTAGRAM_APP_SECRET?.trim();
 
-  let stateData: { uid?: string; redirectUri?: string } = {};
-  if (typeof state === 'string' && state) {
-    try {
-      stateData = JSON.parse(Buffer.from(state, 'base64url').toString('utf8'));
-    } catch {
-      // ignore malformed state
-    }
-  }
-
   const APP_URL = String((req.session as any).appUrl || resolvePublicAppUrl(req)).replace(/\/+$/, '');
-  const REDIRECT_URI = stateData.redirectUri || `${APP_URL}/api/auth/instagram-direct/callback`;
-  console.log('[Instagram Direct Callback] Exchanging code with redirect_uri:', REDIRECT_URI);
+  const verifiedState = verifyOAuthState(state);
 
   if (!code) {
-    return res.status(400).send(errorPage('NO_CODE', 'No authorization code received from Instagram.'));
+    return res.status(400).send(errorPage('NO_CODE', 'No authorization code received from Instagram.', APP_URL));
   }
+
+  if (!verifiedState) {
+    return res.status(400).send(errorPage('INVALID_STATE', 'Invalid or expired OAuth state. Please try connecting again.', APP_URL));
+  }
+
+  const sessionUid = (req.session as any).firebaseUid;
+  const sessionNonce = (req.session as any).oauthStateNonce;
+  if ((sessionUid && sessionUid !== verifiedState.uid) || (sessionNonce && sessionNonce !== verifiedState.nonce)) {
+    return res.status(403).send(errorPage('STATE_MISMATCH', 'OAuth session mismatch. Please try connecting again.', APP_URL));
+  }
+  delete (req.session as any).oauthStateNonce;
+
+  const REDIRECT_URI = verifiedState.redirectUri;
+  console.log('[Instagram Direct Callback] Exchanging code with verified redirect_uri');
 
   try {
     const cleanCode = String(code).split('#')[0].trim();
@@ -1228,7 +1741,7 @@ app.get('/api/auth/instagram-direct/callback', async (req, res) => {
 
     const shortLivedToken = tokenRes.data?.access_token;
     if (!shortLivedToken) {
-      return res.send(errorPage('TOKEN_ERROR', 'Instagram did not return an access token.'));
+      return res.send(errorPage('TOKEN_ERROR', 'Instagram did not return an access token.', APP_URL));
     }
 
     let finalToken = shortLivedToken;
@@ -1246,20 +1759,18 @@ app.get('/api/auth/instagram-direct/callback', async (req, res) => {
         expiresIn = longRes.data.expires_in ?? null;
       }
     } catch (exchangeErr: any) {
-      console.warn('[Instagram Direct] Long-lived token exchange failed:', exchangeErr.response?.data || exchangeErr.message);
+      console.warn('[Instagram Direct] Long-lived token exchange failed:', exchangeErr.response?.data?.error?.message || exchangeErr.message);
     }
 
     const meRes = await axios.get('https://graph.instagram.com/v21.0/me', {
-      params: {
-        fields: 'user_id,username,profile_picture_url',
-        access_token: finalToken
-      }
+      params: { fields: 'user_id,username,profile_picture_url' },
+      headers: { Authorization: `Bearer ${finalToken}` }
     });
 
     const instagramUserId = String(meRes.data?.user_id || meRes.data?.id || tokenRes.data?.user_id || '');
-    const firebaseUid = stateData.uid || (req.session as any).firebaseUid;
-    if (!firebaseUid) return res.send(errorPage('SESSION_ERROR', 'Session expired. Please try connecting again.'));
-    if (!instagramUserId) return res.send(errorPage('PROFILE_ERROR', 'Could not determine your Instagram Business/Creator user ID.'));
+    const firebaseUid = verifiedState.uid;
+    if (!firebaseUid) return res.send(errorPage('SESSION_ERROR', 'Session expired. Please try connecting again.', APP_URL));
+    if (!instagramUserId) return res.send(errorPage('PROFILE_ERROR', 'Could not determine your Instagram Business/Creator user ID.', APP_URL));
 
     const saved = await saveInstagramConnection(
       firebaseUid,
@@ -1277,30 +1788,13 @@ app.get('/api/auth/instagram-direct/callback', async (req, res) => {
       'instagram'
     );
 
-    if (!saved) return res.send(errorPage('SAVE_ERROR', 'Failed to save Instagram connection.'));
+    if (!saved) return res.send(errorPage('SAVE_ERROR', 'Failed to save Instagram connection.', APP_URL));
 
-    res.send(`
-      <html>
-        <body style="font-family: sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; background: #0f172a; color: white;">
-          <script>
-            if (window.opener) {
-              window.opener.postMessage({ type: 'INSTAGRAM_AUTH_SUCCESS' }, '*');
-              window.close();
-            } else {
-              window.location.href = '/';
-            }
-          </script>
-          <div style="text-align: center;">
-            <h2 style="color: #6366f1;">Instagram Connected!</h2>
-            <p style="opacity: 0.6;">This window will close automatically.</p>
-          </div>
-        </body>
-      </html>
-    `);
+    res.send(successPage('Instagram Connected!', APP_URL));
   } catch (error: any) {
-    console.error('[Instagram Direct OAuth Error]:', error.response?.data || error.message);
-    const errMsg = error.response?.data?.error_message || error.response?.data?.error?.message || error.message;
-    res.send(errorPage('OAUTH_ERROR', `${errMsg} (redirect_uri: ${REDIRECT_URI}, app_id: ${INSTAGRAM_APP_ID})`));
+    console.error('[Instagram Direct OAuth Error]:', error.response?.data?.error_message || error.response?.data?.error?.message || error.message);
+    const errMsg = error.response?.data?.error_message || error.response?.data?.error?.message || 'Instagram OAuth authentication failed.';
+    res.send(errorPage('OAUTH_ERROR', errMsg, APP_URL));
   }
 });
 
@@ -2425,24 +2919,90 @@ app.post('/api/automation/poll-comments', verifyFirebaseToken, async (req: any, 
   }
 });
 
+// AI suggest semantic narration, comment replies & private DM messages
+app.post('/api/automation/ai-suggest', verifyFirebaseToken, async (req: any, res) => {
+  try {
+    const { keyword, narration, type, mode, tone, postCaption } = req.body || {};
+    if (!keyword || typeof keyword !== 'string' || !keyword.trim()) {
+      return res.status(400).json({ error: 'Trigger keyword is required for AI suggestions' });
+    }
+
+    const validType = (['COMMENT', 'MESSAGE', 'ALL'].includes(type) ? type : 'ALL') as 'COMMENT' | 'MESSAGE' | 'ALL';
+    const validMode = (['all', 'narration', 'messages'].includes(mode) ? mode : 'all') as 'all' | 'narration' | 'messages';
+    const validTone = (['friendly', 'professional', 'sales', 'supportive'].includes(tone) ? tone : 'friendly') as 'friendly' | 'professional' | 'sales' | 'supportive';
+
+    const result = await generateAutomationSuggestionsVercel({
+      keyword: keyword.trim(),
+      narration: typeof narration === 'string' ? narration.trim() : null,
+      type: validType,
+      mode: validMode,
+      tone: validTone,
+      postCaption: typeof postCaption === 'string' ? postCaption : null
+    });
+
+    res.json({ success: true, ...result });
+  } catch (error: any) {
+    console.error('[Automation] Error generating AI suggestions:', error.message);
+    res.status(500).json({ error: 'Failed to generate AI suggestions', details: error.message });
+  }
+});
+
+// Test semantic match live preview simulator
+app.post('/api/automation/test-match', verifyFirebaseToken, async (req: any, res) => {
+  try {
+    const { sampleText, keyword, narration } = req.body || {};
+    if (!sampleText || typeof sampleText !== 'string' || !sampleText.trim()) {
+      return res.status(400).json({ error: 'Sample comment text is required' });
+    }
+    if (!keyword || typeof keyword !== 'string' || !keyword.trim()) {
+      return res.status(400).json({ error: 'Trigger keyword is required' });
+    }
+
+    const result = await evaluateSemanticMatchVercel(
+      sampleText.trim(),
+      [
+        {
+          ruleId: 'preview',
+          keyword: keyword.trim(),
+          narration: typeof narration === 'string' && narration.trim() ? narration.trim() : null
+        }
+      ],
+      { forceSemantic: true }
+    );
+
+    res.json({
+      success: true,
+      matched: result.matched,
+      matchType: result.matchType,
+      confidence: result.confidence,
+      reason: result.reason,
+      provider: result.provider,
+      model: result.model
+    });
+  } catch (error: any) {
+    console.error('[Automation] Error testing semantic match:', error.message);
+    res.status(500).json({ error: 'Failed to test semantic match', details: error.message });
+  }
+});
+
 // ============================================================================
 // WEBHOOK ROUTES (inlined from routes/webhook.routes.ts)
 // ============================================================================
 
 app.get('/api/webhooks/instagram', (req, res) => {
-  console.log('[Webhook] Verification request received');
-  console.log('[Webhook] Full query params:', req.query);
-  
   const mode = req.query['hub.mode'];
-  const token = req.query['hub.verify_token'];
-  const challenge = req.query['hub.challenge'];
+  const token = typeof req.query['hub.verify_token'] === 'string' ? req.query['hub.verify_token'] : '';
+  const challenge = typeof req.query['hub.challenge'] === 'string' ? req.query['hub.challenge'] : '';
 
-  console.log('[Webhook] Mode:', mode);
-  console.log('[Webhook] Token:', token);
+  const VERIFY_TOKEN = process.env.WEBHOOK_VERIFY_TOKEN?.trim() ||
+    (process.env.NODE_ENV === 'production' ? '' : 'instaflow_webhook_token_123');
 
-  const VERIFY_TOKEN = process.env.WEBHOOK_VERIFY_TOKEN || 'instaflow_webhook_token_123';
+  if (!VERIFY_TOKEN) {
+    console.error('[Webhook] WEBHOOK_VERIFY_TOKEN is not configured');
+    return res.status(503).send('Webhook verification not configured');
+  }
 
-  if (mode === 'subscribe' && token === VERIFY_TOKEN) {
+  if (mode === 'subscribe' && token && timingSafeCompare(token, VERIFY_TOKEN)) {
     console.log('[Webhook] ✅ Verification successful');
     res.status(200).send(challenge);
   } else {
@@ -2452,10 +3012,12 @@ app.get('/api/webhooks/instagram', (req, res) => {
 });
 
 app.post('/api/webhooks/instagram', async (req, res) => {
-  console.log('[Webhook] =====================================');
-  console.log('[Webhook] Notification received at:', new Date().toISOString());
-  console.log('[Webhook] Request body:', JSON.stringify(req.body, null, 2));
-  console.log('[Webhook] =====================================');
+  if (!verifyMetaWebhookSignature(req)) {
+    console.error('[Webhook] ❌ Invalid or missing X-Hub-Signature-256');
+    return res.status(401).send('Invalid signature');
+  }
+
+  console.log('[Webhook] Verified notification received at:', new Date().toISOString());
 
   try {
     const body = req.body;
@@ -2465,93 +3027,124 @@ app.post('/api/webhooks/instagram', async (req, res) => {
       return res.status(200).send('EVENT_RECEIVED');
     }
 
-    console.log('[Webhook] Body object type:', body.object);
-
     if (body.object !== 'instagram') {
       console.log('[Webhook] Not an Instagram notification, ignoring');
       return res.status(200).send('EVENT_RECEIVED');
     }
 
-    console.log('[Webhook] ✅ This is an Instagram notification');
-    console.log('[Webhook] Entry count:', (body.entry || []).length);
-
     for (const entry of body.entry || []) {
       const instagramUserId = entry.id;
       
       console.log('[Webhook] Processing entry for Instagram user:', instagramUserId);
-      console.log('[Webhook] Changes count:', (entry.changes || []).length);
 
       for (const change of entry.changes || []) {
-        console.log('[Webhook] Change field:', change.field);
-        
         if (change.field === 'comments') {
           const commentData = change.value;
-          
-          console.log('[Webhook] ✅ Comment event detected!');
-          console.log('[Webhook] Comment data:', JSON.stringify(commentData, null, 2));
 
           // Await processing before responding so Vercel does not freeze the serverless function early
-          console.log('[Webhook] Calling processComment function...');
           try {
             await processComment(instagramUserId, commentData);
           } catch (err: any) {
-            console.error('[Webhook] ❌ Error in processComment:', err);
-            console.error('[Webhook] Error stack:', err?.stack);
+            console.error('[Webhook] ❌ Error in processComment:', err?.message || err);
           }
-        } else {
-          console.log('[Webhook] Ignoring change field:', change.field);
         }
       }
     }
   } catch (error: any) {
-    console.error('[Webhook] ❌ Error processing notification:', error);
-    console.error('[Webhook] Error stack:', error.stack);
+    console.error('[Webhook] ❌ Error processing notification:', error?.message || error);
   }
 
   return res.status(200).send('EVENT_RECEIVED');
 });
 
 // ============================================================================
-// AI ROUTES (inlined from routes/ai.routes.ts) - PLACEHOLDER
+// AI ROUTES (inlined from routes/ai.routes.ts)
 // ============================================================================
 
-app.post('/api/ai/generate', async (req, res) => {
+app.post('/api/ai/generate', verifyFirebaseToken, aiRateLimiter, async (req, res) => {
   try {
-    return res.status(501).json({
-      success: false,
-      error: 'AI generation not implemented yet. Install and configure GEMINI_API_KEY to enable.'
-    });
+    const { prompt, systemInstruction, temperature, maxTokens } = req.body || {};
+    if (!prompt || typeof prompt !== 'string') {
+      return res.status(400).json({ success: false, error: 'Prompt is required' });
+    }
+    const cleanPrompt = prompt.slice(0, 8000);
+    const cleanSystem = typeof systemInstruction === 'string' ? systemInstruction.slice(0, 2000) : undefined;
+    const safeMaxTokens = typeof maxTokens === 'number' && Number.isFinite(maxTokens)
+      ? Math.min(Math.max(Math.floor(maxTokens), 1), 2048)
+      : undefined;
+    const ai = getGeminiClient();
+    if (!ai) {
+      return res.status(503).json({ success: false, error: 'GEMINI_API_KEY not configured' });
+    }
+    const models = await getAvailableVercelGeminiModels(ai);
+    let lastError: any = null;
+    for (const model of models) {
+      try {
+        const config: any = {};
+        if (cleanSystem) config.systemInstruction = cleanSystem;
+        if (temperature !== undefined) config.temperature = temperature;
+        if (safeMaxTokens) config.maxOutputTokens = safeMaxTokens;
+        const result = await ai.models.generateContent({ model, contents: cleanPrompt, config });
+        return res.json({ success: true, text: result.text || '', model });
+      } catch (err: any) {
+        lastError = err;
+      }
+    }
+    throw lastError || new Error('All Gemini models failed');
   } catch (error: any) {
-    console.error('[AI Route] Error:', error);
+    console.error('[AI Route] Error:', error?.message || error);
     return res.status(500).json({
       success: false,
-      error: error.message || 'Failed to generate AI content',
+      error: 'Failed to generate AI content',
     });
   }
 });
 
-app.post('/api/ai/chat', async (req, res) => {
+app.post('/api/ai/chat', verifyFirebaseToken, aiRateLimiter, async (req, res) => {
   try {
-    return res.status(501).json({
-      success: false,
-      error: 'AI chat not implemented yet. Install and configure GEMINI_API_KEY to enable.'
-    });
+    const { message, history, systemInstruction } = req.body || {};
+    if (!message || typeof message !== 'string') {
+      return res.status(400).json({ success: false, error: 'Message is required' });
+    }
+    const cleanMessage = message.slice(0, 8000);
+    const cleanSystem = typeof systemInstruction === 'string' ? systemInstruction.slice(0, 2000) : undefined;
+    const ai = getGeminiClient();
+    if (!ai) {
+      return res.status(503).json({ success: false, error: 'GEMINI_API_KEY not configured' });
+    }
+    const models = await getAvailableVercelGeminiModels(ai);
+    const safeHistory = Array.isArray(history) ? history.slice(-20) : [];
+    const historyText = safeHistory.length > 0
+      ? `Conversation history:\n${JSON.stringify(safeHistory)}\n\nUser: ${cleanMessage}`
+      : cleanMessage;
+    let lastError: any = null;
+    for (const model of models) {
+      try {
+        const config: any = {};
+        if (cleanSystem) config.systemInstruction = cleanSystem;
+        const result = await ai.models.generateContent({ model, contents: historyText, config });
+        return res.json({ success: true, text: result.text || '', model });
+      } catch (err: any) {
+        lastError = err;
+      }
+    }
+    throw lastError || new Error('All Gemini models failed');
   } catch (error: any) {
-    console.error('[AI Route] Error:', error);
+    console.error('[AI Route] Error:', error?.message || error);
     return res.status(500).json({
       success: false,
-      error: error.message || 'Failed to process chat message',
+      error: 'Failed to process chat message',
     });
   }
 });
 
 app.get('/api/ai/health', (req, res) => {
-  const isConfigured = !!process.env.GEMINI_API_KEY;
+  const isConfigured = !!(process.env.GEMINI_API_KEY?.trim() || process.env.OPENAI_API_KEY?.trim());
   
   res.json({
     success: true,
     configured: isConfigured,
-    model: 'gemini-2.0-flash-exp',
+    model: process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash',
     status: isConfigured ? 'ready' : 'not_configured'
   });
 });
@@ -2901,11 +3494,13 @@ app.post('/api/scheduler/posts/:postId/publish-now', verifyFirebaseToken, async 
 
 app.get('/api/scheduler/run-due', async (req, res) => {
   const cronSecret = process.env.CRON_SECRET?.trim();
-  if (cronSecret) {
-    const authHeader = req.headers.authorization;
-    const querySecret = req.query.secret;
-    const provided = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : String(querySecret || '');
-    if (provided !== cronSecret) return res.status(401).json({ error: 'Unauthorized cron request' });
+  if (!cronSecret) {
+    return res.status(503).json({ error: 'CRON_SECRET is not configured' });
+  }
+  const authHeader = req.headers.authorization;
+  const provided = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!provided || !timingSafeCompare(provided, cronSecret)) {
+    return res.status(401).json({ error: 'Unauthorized cron request' });
   }
   try {
     const nowMs = Date.now();
@@ -2933,13 +3528,13 @@ app.get('/api/scheduler/run-due', async (req, res) => {
 // Combined 1-minute cron endpoint for Vercel (runs both scheduled posts + comment/DM auto-reply polling)
 app.get('/api/cron/tick', async (req, res) => {
   const cronSecret = process.env.CRON_SECRET?.trim();
-  if (cronSecret) {
-    const authHeader = req.headers.authorization;
-    const querySecret = req.query.secret;
-    const provided = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : String(querySecret || '');
-    if (provided !== cronSecret) {
-      return res.status(401).json({ error: 'Unauthorized cron request' });
-    }
+  if (!cronSecret) {
+    return res.status(503).json({ error: 'CRON_SECRET is not configured' });
+  }
+  const authHeader = req.headers.authorization;
+  const provided = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!provided || !timingSafeCompare(provided, cronSecret)) {
+    return res.status(401).json({ error: 'Unauthorized cron request' });
   }
 
   const summary: any = {
@@ -3359,7 +3954,7 @@ function classifyCommentIntent(text: string): 'lead' | 'question' | 'support' | 
 let cachedVercelGeminiModels: { fetchedAt: number; models: string[] } | null = null;
 
 async function getAvailableVercelGeminiModels(gemini: GoogleGenAI): Promise<string[]> {
-  const preferred = process.env.GEMINI_MODEL?.trim() || 'gemini-3.8-flash';
+  const preferred = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
   const now = Date.now();
   if (cachedVercelGeminiModels && now - cachedVercelGeminiModels.fetchedAt < 10 * 60 * 1000) {
     return Array.from(new Set([preferred, ...cachedVercelGeminiModels.models]));

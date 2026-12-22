@@ -12,10 +12,20 @@ import {
   MessageCircle,
   Globe,
   AlertCircle,
-  X
+  X,
+  Sparkles,
+  Loader2,
+  FlaskConical,
+  CheckCircle2,
+  XCircle
 } from 'lucide-react';
 import * as automationService from '../services/automationService';
-import { AutomationRule, InstagramPost } from '../types/automationTypes';
+import {
+  AutomationRule,
+  InstagramPost,
+  AutomationTone,
+  SemanticTestResponse
+} from '../types/automationTypes';
 
 export default function AutomationManager() {
   const [rules, setRules] = useState<AutomationRule[]>([]);
@@ -39,6 +49,111 @@ export default function AutomationManager() {
   });
   const [defaultReplyMode, setDefaultReplyMode] = useState<'COMMENT' | 'MESSAGE' | 'ALL'>('COMMENT');
   const [defaultDailyLimit, setDefaultDailyLimit] = useState<number>(0);
+
+  // AI Assistant state
+  const [aiTone, setAiTone] = useState<AutomationTone>('friendly');
+  const [aiLoadingMode, setAiLoadingMode] = useState<'all' | 'narration' | 'messages' | null>(null);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [aiProvider, setAiProvider] = useState<string | null>(null);
+  const [exampleTriggers, setExampleTriggers] = useState<string[]>([]);
+  const [commentSuggestions, setCommentSuggestions] = useState<string[]>([]);
+  const [dmSuggestions, setDmSuggestions] = useState<string[]>([]);
+
+  // Live Semantic Match Tester state
+  const [showTester, setShowTester] = useState(false);
+  const [sampleComment, setSampleComment] = useState('');
+  const [isTestingMatch, setIsTestingMatch] = useState(false);
+  const [testResult, setTestResult] = useState<SemanticTestResponse | null>(null);
+
+  const resetAiAssistant = () => {
+    setAiError(null);
+    setAiProvider(null);
+    setExampleTriggers([]);
+    setCommentSuggestions([]);
+    setDmSuggestions([]);
+    setSampleComment('');
+    setTestResult(null);
+    setShowTester(false);
+  };
+
+  const handleAiSuggest = async (mode: 'all' | 'narration' | 'messages') => {
+    if (!newRule.keyword.trim()) {
+      setAiError('Enter a Trigger Keyword first so AI can analyze it.');
+      return;
+    }
+
+    try {
+      setAiLoadingMode(mode);
+      setAiError(null);
+
+      const selectedPost = newRule.targetMediaId
+        ? posts.find((p) => p.id === newRule.targetMediaId)
+        : undefined;
+
+      const res = await automationService.suggestRuleWithAI({
+        keyword: newRule.keyword.trim(),
+        narration: mode === 'narration' ? null : newRule.narration.trim() || null,
+        type: newRule.type as 'COMMENT' | 'MESSAGE' | 'ALL',
+        mode,
+        tone: aiTone,
+        postCaption: selectedPost?.caption || null
+      });
+
+      setAiProvider(res.provider === 'gemini' ? `Gemini (${res.model || 'Flash'})` : res.provider === 'openai' ? 'OpenAI' : 'Smart Template');
+
+      if (mode === 'all' || mode === 'narration') {
+        if (res.narration) {
+          setNewRule((prev) => ({ ...prev, narration: res.narration }));
+        }
+        setExampleTriggers(res.exampleTriggers || []);
+      }
+
+      if (mode === 'all' || mode === 'messages') {
+        const nextComments = res.commentReplies || [];
+        const nextDms = res.dmMessages || [];
+        setCommentSuggestions(nextComments);
+        setDmSuggestions(nextDms);
+
+        setNewRule((prev) => ({
+          ...prev,
+          narration: mode === 'all' && res.narration ? res.narration : prev.narration,
+          reply:
+            (prev.type === 'COMMENT' || prev.type === 'ALL') && nextComments.length > 0 && (mode === 'all' || !prev.reply.trim())
+              ? nextComments[0]
+              : prev.reply,
+          dmMessage:
+            (prev.type === 'MESSAGE' || prev.type === 'ALL') && nextDms.length > 0 && (mode === 'all' || !prev.dmMessage.trim())
+              ? nextDms[0]
+              : prev.dmMessage
+        }));
+      }
+    } catch (err: any) {
+      setAiError(err.message || 'Failed to generate AI suggestions');
+    } finally {
+      setAiLoadingMode(null);
+    }
+  };
+
+  const handleTestSemanticMatch = async (overrideText?: string) => {
+    const textToTest = (overrideText ?? sampleComment).trim();
+    if (!newRule.keyword.trim() || !textToTest) return;
+
+    try {
+      setIsTestingMatch(true);
+      setTestResult(null);
+      setAiError(null);
+      const res = await automationService.testSemanticMatch({
+        sampleText: textToTest,
+        keyword: newRule.keyword.trim(),
+        narration: newRule.narration.trim() || null
+      });
+      setTestResult(res);
+    } catch (err: any) {
+      setAiError(err.message || 'Failed to test semantic match');
+    } finally {
+      setIsTestingMatch(false);
+    }
+  };
 
   useEffect(() => {
     fetchWorkspaceSettings()
@@ -116,6 +231,7 @@ export default function AutomationManager() {
       setIsAdding(false);
       setEditingRuleId(null);
       setNewRule({ keyword: '', reply: '', dmMessage: '', narration: '', type: 'COMMENT', targetMediaId: '' });
+      resetAiAssistant();
     } catch (err: any) {
       setModalError(err.message || `Failed to ${editingRuleId ? 'update' : 'create'} rule`);
     }
@@ -123,6 +239,7 @@ export default function AutomationManager() {
 
   const openAddRuleForPost = (postId?: string) => {
     setEditingRuleId(null);
+    resetAiAssistant();
     setNewRule({
       keyword: '',
       reply: '',
@@ -136,6 +253,7 @@ export default function AutomationManager() {
 
   const openEditRule = (rule: AutomationRule) => {
     setEditingRuleId(rule.ruleId);
+    resetAiAssistant();
     setNewRule({
       keyword: rule.keyword || '',
       reply: rule.replyMessage || '',
@@ -301,10 +419,84 @@ export default function AutomationManager() {
                       ))}
                     </select>
                   </div>
+                  {/* AI Automation Assistant Toolbar */}
+                  <div className="p-4 rounded-2xl bg-gradient-to-r from-indigo-500/15 via-purple-500/15 to-fuchsia-500/10 border border-indigo-500/25 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-2">
+                        <div className="p-1.5 rounded-lg bg-indigo-500/20 text-indigo-300">
+                          <Sparkles className="w-4 h-4" />
+                        </div>
+                        <div>
+                          <p className="text-xs font-bold text-white">AI Rule Assistant</p>
+                          <p className="text-[11px] text-white/50">
+                            Analyzes your trigger keyword to draft Semantic Narration, Comment Reply &amp; Private DM
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleAiSuggest('all')}
+                        disabled={!newRule.keyword.trim() || aiLoadingMode !== null}
+                        className="flex items-center gap-2 bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 disabled:opacity-40 text-white px-4 py-2 rounded-xl text-xs font-bold transition-all shadow-lg shadow-indigo-500/20"
+                      >
+                        {aiLoadingMode === 'all' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3.5 h-3.5" />
+                        )}
+                        {aiLoadingMode === 'all' ? 'Generating...' : 'Auto-Fill with AI'}
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-white/40 mr-1">Tone:</span>
+                        {(['friendly', 'professional', 'sales', 'supportive'] as AutomationTone[]).map((tone) => (
+                          <button
+                            key={tone}
+                            type="button"
+                            onClick={() => setAiTone(tone)}
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold capitalize transition-all ${
+                              aiTone === tone
+                                ? 'bg-indigo-500/30 text-indigo-200 border border-indigo-400/40'
+                                : 'bg-white/5 text-white/50 hover:text-white border border-transparent'
+                            }`}
+                          >
+                            {tone}
+                          </button>
+                        ))}
+                      </div>
+                      {aiProvider && (
+                        <span className="text-[10px] text-indigo-300/70 font-medium">
+                          Suggested via {aiProvider}
+                        </span>
+                      )}
+                    </div>
+                    {aiError && (
+                      <p className="text-xs text-red-300 bg-red-500/10 border border-red-500/20 rounded-xl px-3 py-2">
+                        {aiError}
+                      </p>
+                    )}
+                  </div>
+
                   <div className="space-y-2">
-                    <label className="text-[10px] font-bold text-white/40 uppercase tracking-widest">
-                      Semantic Narration / Meaning (Optional)
-                    </label>
+                    <div className="flex items-center justify-between">
+                      <label className="text-[10px] font-bold text-white/40 uppercase tracking-widest">
+                        Semantic Narration / Meaning (Optional)
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => handleAiSuggest('narration')}
+                        disabled={!newRule.keyword.trim() || aiLoadingMode !== null}
+                        className="flex items-center gap-1.5 text-[11px] font-semibold text-indigo-300 hover:text-indigo-200 disabled:opacity-40 transition-colors"
+                      >
+                        {aiLoadingMode === 'narration' ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3 h-3" />
+                        )}
+                        Suggest Narration
+                      </button>
+                    </div>
                     <input
                       type="text"
                       placeholder="e.g. Match if user asks about cost, pricing, rates, or how much this costs"
@@ -312,29 +504,188 @@ export default function AutomationManager() {
                       value={newRule.narration}
                       onChange={(e) => setNewRule({ ...newRule, narration: e.target.value })}
                     />
+                    {exampleTriggers.length > 0 && (
+                      <div className="flex items-center gap-1.5 flex-wrap pt-1">
+                        <span className="text-[10px] text-white/40 uppercase font-bold tracking-wider">Also matches:</span>
+                        {exampleTriggers.map((phrase, idx) => (
+                          <button
+                            key={idx}
+                            type="button"
+                            title="Click to test this phrase"
+                            onClick={() => {
+                              setShowTester(true);
+                              setSampleComment(phrase);
+                              handleTestSemanticMatch(phrase);
+                            }}
+                            className="text-[11px] px-2.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-200 border border-indigo-500/25 hover:bg-indigo-500/30 transition-colors"
+                          >
+                            &ldquo;{phrase}&rdquo;
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                   {(newRule.type === 'COMMENT' || newRule.type === 'ALL') && (
                     <div className="space-y-2">
-                      <label className="text-[10px] font-bold text-white/40 uppercase tracking-widest">Comment Auto-Reply Message</label>
+                      <div className="flex items-center justify-between">
+                        <label className="text-[10px] font-bold text-white/40 uppercase tracking-widest">Comment Auto-Reply Message</label>
+                        <button
+                          type="button"
+                          onClick={() => handleAiSuggest('messages')}
+                          disabled={!newRule.keyword.trim() || aiLoadingMode !== null}
+                          className="flex items-center gap-1.5 text-[11px] font-semibold text-indigo-300 hover:text-indigo-200 disabled:opacity-40 transition-colors"
+                        >
+                          {aiLoadingMode === 'messages' ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Sparkles className="w-3 h-3" />
+                          )}
+                          AI Suggest Replies
+                        </button>
+                      </div>
                       <textarea 
                         placeholder="Public reply on the comment (e.g. Sent you the details in DM!)"
                         className="w-full bg-white/5 border border-white/5 rounded-xl px-4 py-3 outline-none text-white h-24 resize-none focus:bg-white/10 transition-colors"
                         value={newRule.reply}
                         onChange={(e) => setNewRule({...newRule, reply: e.target.value})}
                       />
+                      {commentSuggestions.length > 0 && (
+                        <div className="space-y-1.5 pt-1">
+                          <p className="text-[10px] font-bold uppercase tracking-wider text-white/40">
+                            Click a suggestion to apply:
+                          </p>
+                          <div className="flex flex-col gap-1.5">
+                            {commentSuggestions.map((suggestion, idx) => (
+                              <button
+                                key={idx}
+                                type="button"
+                                onClick={() => setNewRule((prev) => ({ ...prev, reply: suggestion }))}
+                                className={`text-left text-xs px-3 py-2 rounded-xl border transition-all ${
+                                  newRule.reply === suggestion
+                                    ? 'bg-indigo-500/25 border-indigo-400/50 text-white'
+                                    : 'bg-white/5 border-white/10 text-white/75 hover:bg-white/10 hover:text-white'
+                                }`}
+                              >
+                                {suggestion}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
                   {(newRule.type === 'MESSAGE' || newRule.type === 'ALL') && (
                     <div className="space-y-2">
-                      <label className="text-[10px] font-bold text-white/40 uppercase tracking-widest">Private DM Message</label>
+                      <div className="flex items-center justify-between">
+                        <label className="text-[10px] font-bold text-white/40 uppercase tracking-widest">Private DM Message</label>
+                        <button
+                          type="button"
+                          onClick={() => handleAiSuggest('messages')}
+                          disabled={!newRule.keyword.trim() || aiLoadingMode !== null}
+                          className="flex items-center gap-1.5 text-[11px] font-semibold text-indigo-300 hover:text-indigo-200 disabled:opacity-40 transition-colors"
+                        >
+                          {aiLoadingMode === 'messages' ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Sparkles className="w-3 h-3" />
+                          )}
+                          AI Suggest DMs
+                        </button>
+                      </div>
                       <textarea 
                         placeholder="Private DM sent directly to that user (e.g. Here is the price & link: ...)"
                         className="w-full bg-white/5 border border-white/5 rounded-xl px-4 py-3 outline-none text-white h-24 resize-none focus:bg-white/10 transition-colors"
                         value={newRule.dmMessage}
                         onChange={(e) => setNewRule({...newRule, dmMessage: e.target.value})}
                       />
+                      {dmSuggestions.length > 0 && (
+                        <div className="space-y-1.5 pt-1">
+                          <p className="text-[10px] font-bold uppercase tracking-wider text-white/40">
+                            Click a DM suggestion to apply:
+                          </p>
+                          <div className="flex flex-col gap-1.5">
+                            {dmSuggestions.map((suggestion, idx) => (
+                              <button
+                                key={idx}
+                                type="button"
+                                onClick={() => setNewRule((prev) => ({ ...prev, dmMessage: suggestion }))}
+                                className={`text-left text-xs px-3 py-2 rounded-xl border transition-all ${
+                                  newRule.dmMessage === suggestion
+                                    ? 'bg-indigo-500/25 border-indigo-400/50 text-white'
+                                    : 'bg-white/5 border-white/10 text-white/75 hover:bg-white/10 hover:text-white'
+                                }`}
+                              >
+                                {suggestion}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
+
+                  {/* Collapsible Live Semantic Match Simulator */}
+                  <div className="pt-1 border-t border-white/10">
+                    <button
+                      type="button"
+                      onClick={() => setShowTester((prev) => !prev)}
+                      className="flex items-center gap-2 text-xs font-semibold text-white/60 hover:text-indigo-300 transition-colors"
+                    >
+                      <FlaskConical className="w-3.5 h-3.5" />
+                      {showTester ? 'Hide Semantic Match Tester' : 'Test Semantic Match with a Sample Comment'}
+                    </button>
+                    {showTester && (
+                      <div className="mt-3 p-4 rounded-2xl bg-white/5 border border-white/10 space-y-3">
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            placeholder='Try e.g. "How much does this cost?" or "Kitne ka hai?"'
+                            className="flex-1 bg-black/20 border border-white/10 rounded-xl px-3.5 py-2 text-sm text-white outline-none focus:border-indigo-400/50"
+                            value={sampleComment}
+                            onChange={(e) => setSampleComment(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                handleTestSemanticMatch();
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleTestSemanticMatch()}
+                            disabled={!newRule.keyword.trim() || !sampleComment.trim() || isTestingMatch}
+                            className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-bold flex items-center gap-1.5 transition-colors"
+                          >
+                            {isTestingMatch ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FlaskConical className="w-3.5 h-3.5" />}
+                            Test
+                          </button>
+                        </div>
+                        {testResult && (
+                          <div
+                            className={`p-3 rounded-xl border text-xs flex items-start gap-2.5 ${
+                              testResult.matched
+                                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                                : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                            }`}
+                          >
+                            {testResult.matched ? (
+                              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                            ) : (
+                              <XCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                            )}
+                            <div className="space-y-0.5">
+                              <p className="font-bold">
+                                {testResult.matched
+                                  ? `Matched (${testResult.matchType === 'exact' ? 'Exact Keyword' : 'AI Semantic'} • ${Math.round(testResult.confidence * 100)}%)`
+                                  : `No Match (${Math.round(testResult.confidence * 100)}%)`}
+                              </p>
+                              <p className="text-white/70">{testResult.reason}</p>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
                   <div className="flex justify-end gap-3 pt-2">
                     <button 
                       onClick={() => {

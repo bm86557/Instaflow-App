@@ -1,3 +1,5 @@
+import { auth } from '../lib/firebase.js';
+
 /**
  * AI Service - Secure Backend Implementation
  * All AI calls go through /api/ai endpoints to protect GEMINI_API_KEY
@@ -21,10 +23,17 @@ interface AIResponse {
  */
 async function generateAIContent(options: AIGenerateOptions): Promise<AIResponse> {
   try {
+    const user = auth.currentUser;
+    if (!user) {
+      throw new Error('User must be authenticated to use AI features');
+    }
+    const token = await user.getIdToken();
+
     const response = await fetch('/api/ai/generate', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        'Authorization': `Bearer ${token}`,
       },
       body: JSON.stringify(options),
     });

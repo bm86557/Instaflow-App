@@ -74,3 +74,38 @@ export interface UpdateRuleRequest {
   priority?: number;
   dailyLimit?: number;
 }
+
+export type AutomationTone = 'friendly' | 'professional' | 'sales' | 'supportive';
+
+export interface AutomationAISuggestRequest {
+  keyword: string;
+  narration?: string | null;
+  type: 'COMMENT' | 'MESSAGE' | 'ALL';
+  mode?: 'all' | 'narration' | 'messages';
+  tone?: AutomationTone;
+  postCaption?: string | null;
+}
+
+export interface AutomationAISuggestResponse {
+  narration: string;
+  exampleTriggers: string[];
+  commentReplies: string[];
+  dmMessages: string[];
+  provider: 'gemini' | 'openai' | 'fallback';
+  model?: string;
+}
+
+export interface SemanticTestRequest {
+  sampleText: string;
+  keyword: string;
+  narration?: string | null;
+}
+
+export interface SemanticTestResponse {
+  matched: boolean;
+  matchType: 'exact' | 'semantic' | 'none';
+  confidence: number;
+  reason: string;
+  provider: 'exact' | 'gemini' | 'openai' | 'fallback' | 'none';
+  model?: string;
+}

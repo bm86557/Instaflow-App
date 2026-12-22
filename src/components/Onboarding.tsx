@@ -80,7 +80,8 @@ export default function Onboarding({ onSuccess }: OnboardingProps) {
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
-      // Validate origin is from AI Studio preview or current location
+      // Strictly validate origin matches the current app origin
+      if (event.origin !== window.location.origin) return;
       if (event.data?.type === 'INSTAGRAM_AUTH_SUCCESS') {
         setIsConnecting(false);
         onSuccess();

@@ -1,7 +1,16 @@
 // src/services/automationService.ts
 
 import { auth } from '../lib/firebase';
-import { CreateRuleRequest, UpdateRuleRequest, AutomationRule, InstagramPost } from '../types/automationTypes';
+import {
+  CreateRuleRequest,
+  UpdateRuleRequest,
+  AutomationRule,
+  InstagramPost,
+  AutomationAISuggestRequest,
+  AutomationAISuggestResponse,
+  SemanticTestRequest,
+  SemanticTestResponse
+} from '../types/automationTypes';
 
 const API_BASE = '/api/automation';
 
@@ -216,4 +225,76 @@ export async function getInstagramPosts(): Promise<InstagramPost[]> {
 
   const data = await response.json();
   return data.posts || [];
+}
+
+/**
+ * Generate AI-powered semantic narration, example triggers, comment replies & private DM messages
+ */
+export async function suggestRuleWithAI(
+  payload: AutomationAISuggestRequest
+): Promise<AutomationAISuggestResponse> {
+  const token = await getAuthToken();
+  const response = await fetch(`${API_BASE}/ai-suggest`, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${token}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(payload)
+  });
+
+  const rawText = await response.text();
+  let data: any = null;
+  try {
+    data = rawText ? JSON.parse(rawText) : null;
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok || !data) {
+    if (response.status === 404 || !data) {
+      throw new Error(
+        `AI endpoint returned an empty/invalid response (HTTP ${response.status}). Please stop and restart "npm run dev" so the new backend routes load.`
+      );
+    }
+    throw new Error(data.error || 'Failed to generate AI suggestions');
+  }
+
+  return data;
+}
+
+/**
+ * Test a sample user comment against keyword + semantic narration via AI
+ */
+export async function testSemanticMatch(
+  payload: SemanticTestRequest
+): Promise<SemanticTestResponse> {
+  const token = await getAuthToken();
+  const response = await fetch(`${API_BASE}/test-match`, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${token}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(payload)
+  });
+
+  const rawText = await response.text();
+  let data: any = null;
+  try {
+    data = rawText ? JSON.parse(rawText) : null;
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok || !data) {
+    if (response.status === 404 || !data) {
+      throw new Error(
+        `Semantic match endpoint returned an empty/invalid response (HTTP ${response.status}). Please stop and restart "npm run dev" so the new backend routes load.`
+      );
+    }
+    throw new Error(data.error || 'Failed to test semantic match');
+  }
+
+  return data;
 }
