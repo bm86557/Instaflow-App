@@ -78,6 +78,17 @@ export async function toggleCommentHidden(commentId: string, hide: boolean): Pro
   return data;
 }
 
+export async function deleteEngagementComment(commentId: string): Promise<{ success: boolean; deletedId: string }> {
+  const headers = await getAuthHeaders();
+  const res = await fetch(`/api/engagement/comments/${encodeURIComponent(commentId)}`, {
+    method: 'DELETE',
+    headers
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || data.details || 'Failed to delete comment on Instagram');
+  return data;
+}
+
 export async function toggleCommentResolved(commentId: string, resolved: boolean): Promise<{ success: boolean; resolved: boolean }> {
   const headers = await getAuthHeaders();
   const res = await fetch('/api/engagement/resolve', {

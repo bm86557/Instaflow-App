@@ -9,6 +9,7 @@ import {
   fetchEngagementInbox,
   sendEngagementReply,
   toggleCommentHidden,
+  deleteEngagementComment,
   toggleCommentResolved,
   saveBrandVoice
 } from '../services/engagementService';
@@ -49,7 +50,7 @@ export function useEngagementInbox() {
       inboxCache.set(currentUid, next);
       setError(null);
 
-      if (fingerprintRef.current !== next.fingerprint || !hasDataRef.current) {
+      if (showSyncIndicator || fingerprintRef.current !== next.fingerprint || !hasDataRef.current) {
         fingerprintRef.current = next.fingerprint;
         hasDataRef.current = true;
         setData(next);
@@ -159,6 +160,26 @@ export function useEngagementInbox() {
     });
   }, []);
 
+  const deleteComment = useCallback(async (commentId: string, parentCommentId?: string) => {
+    await deleteEngagementComment(commentId);
+    const currentUid = auth.currentUser?.uid;
+    setData((prev) => {
+      if (!prev) return prev;
+      const updated: EngagementInboxResponse = {
+        ...prev,
+        items: parentCommentId
+          ? prev.items.map((item) =>
+              item.id === parentCommentId
+                ? { ...item, replies: item.replies.filter((r) => r.id !== commentId) }
+                : item
+            )
+          : prev.items.filter((item) => item.id !== commentId)
+      };
+      if (currentUid) inboxCache.set(currentUid, updated);
+      return updated;
+    });
+  }, []);
+
   const toggleResolve = useCallback(async (commentId: string, nextResolved: boolean) => {
     const currentUid = auth.currentUser?.uid;
     let prevSnapshot: EngagementInboxResponse | null = null;
@@ -207,6 +228,7 @@ export function useEngagementInbox() {
     refresh,
     replyToComment,
     toggleHide,
+    deleteComment,
     toggleResolve,
     updateBrandVoice
   };

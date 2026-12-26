@@ -978,69 +978,41 @@ async function processComment(instagramUserId: string, commentData: any) {
       return;
     }
 
-    const ownerUsersSnapshot = await db.collection('users')
-      .where('instagramUserId', '==', instagramUserId)
+    const rulesSnapshot = await db.collection('automationRules')
+      .where('userId', '==', userId)
+      .where('enabled', '==', true)
       .get();
 
-    const candidateUserIds = new Set<string>();
-    candidateUserIds.add(userId);
-    ownerUsersSnapshot.docs.forEach(ownerDoc => {
-      if (ownerDoc.id) {
-        candidateUserIds.add(ownerDoc.id);
-      }
+    const rulesDocs = rulesSnapshot.docs.filter((doc) => {
+      const data = doc.data();
+      return !data.instagramUserId || String(data.instagramUserId) === String(instagramUserId);
     });
 
-    const rulesDocs: any[] = [];
-    const seenRuleIds = new Set<string>();
-
-    const addRules = (docs: any[]) => {
-      docs.forEach(doc => {
-        if (!seenRuleIds.has(doc.id)) {
-          seenRuleIds.add(doc.id);
-          rulesDocs.push(doc);
-        }
-      });
-    };
-
-    for (const candidateUserId of candidateUserIds) {
-      const rulesSnapshot = await db.collection('automationRules')
-        .where('userId', '==', candidateUserId)
-        .where('enabled', '==', true)
-        .get();
-
-      addRules(rulesSnapshot.docs);
-    }
-
     if (rulesDocs.length === 0) {
-      const fallbackRulesSnapshot = await db.collection('automationRules')
-        .where('enabled', '==', true)
-        .where('instagramUserId', '==', instagramUserId)
-        .get();
-
-      addRules(fallbackRulesSnapshot.docs);
-    }
-
-    if (rulesDocs.length === 0) {
-      console.log('[AutoReply] No active rules found for Instagram account');
+      console.log('[AutoReply] No active rules found for user & Instagram account');
       return;
     }
 
-    console.log('[AutoReply] Found', rulesDocs.length, 'active rules');
+    console.log('[AutoReply] Found', rulesDocs.length, 'active rules for user', userId);
 
     let matchedRule: any = null;
 
     const rules: any[] = rulesDocs
       .map(doc => ({ ruleId: doc.id, ...doc.data() }))
-      .filter((rule: any) => (rule.type === 'COMMENT' || rule.type === 'ALL') && (!rule.targetMediaId || rule.targetMediaId === mediaId));
+      .filter((rule: any) => (rule.type === 'COMMENT' || rule.type === 'ALL') && (!rule.targetMediaId || rule.targetMediaId === mediaId))
+      .sort((a: any, b: any) => (a.priority || 0) - (b.priority || 0));
 
-    rules.sort((a: any, b: any) => {
-      const aSpecific = a.targetMediaId && a.targetMediaId === mediaId ? 0 : 1;
-      const bSpecific = b.targetMediaId && b.targetMediaId === mediaId ? 0 : 1;
-      if (aSpecific !== bSpecific) return aSpecific - bSpecific;
-      return (a.priority || 0) - (b.priority || 0);
-    });
+    const postSpecificRules = rules.filter((r: any) => r.targetMediaId && r.targetMediaId === mediaId);
+    const globalRules = rules.filter((r: any) => !r.targetMediaId);
 
-    const matchResult = await findMatchingRuleWithNarration(commentText, rules);
+    let matchResult = postSpecificRules.length > 0
+      ? await findMatchingRuleWithNarration(commentText, postSpecificRules)
+      : null;
+
+    if (!matchResult && globalRules.length > 0) {
+      matchResult = await findMatchingRuleWithNarration(commentText, globalRules);
+    }
+
     if (matchResult) {
       matchedRule = matchResult.rule;
       console.log('[AutoReply] Matched rule:', matchedRule.ruleId, '- Keyword:', matchedRule.keyword, '- Type:', matchResult.matchType, '- Target:', matchedRule.targetMediaId || 'ALL_POSTS');
@@ -3682,18 +3654,32 @@ app.get('/api/notifications', verifyFirebaseToken, async (req: any, res) => {
       if (d.instagramCommentId) repliedCommentIds.add(String(d.instagramCommentId));
 
       if (d.status === 'sent') {
-        const replyPreview = notifTruncate(d.dmMessage || d.replyMessage || '', 75);
+        const commentReplyPreview = notifTruncate(d.replyMessage || '', 75);
+        const dmPreview = notifTruncate(d.dmMessage || '', 75);
+        const isManualDm = d.channel === 'MANUAL_DM';
+        let detail: string;
+        if (isDm || isManualDm) {
+          detail = isManualDm
+            ? `Sent DM "${dmPreview || commentReplyPreview}"${commenter ? ` to ${commenter}` : ''}`
+            : `Sent DM "${dmPreview || commentReplyPreview}" triggered by "${d.triggerKeyword || 'rule'}"`;
+        } else if (commentReplyPreview && d.dmStatus === 'sent') {
+          detail = `Replied "${commentReplyPreview}"${commenter ? ` to ${commenter}` : ''} • DM sent${dmPreview ? `: "${dmPreview}"` : ''}`;
+        } else if (commentReplyPreview) {
+          detail = `Replied "${commentReplyPreview}"${commenter ? ` to ${commenter}` : ''}`;
+        } else if (dmPreview) {
+          detail = `Sent Private DM "${dmPreview}"${commenter ? ` to ${commenter}` : ''}`;
+        } else {
+          detail = `Replied${commenter ? ` to ${commenter}` : ''}`;
+        }
         items.push({
           id,
           category: 'auto_reply',
-          title: isDm ? 'DM Auto-Reply Sent' : 'Intelligent Auto-Reply',
-          detail: isDm
-            ? `Sent DM "${replyPreview}" triggered by "${d.triggerKeyword || 'rule'}"`
-            : `Replied "${replyPreview}"${commenter ? ` to ${commenter}` : ''}${d.dmStatus === 'sent' ? ' + Private DM sent' : ''}`,
+          title: isDm || isManualDm ? 'DM Auto-Reply Sent' : 'Intelligent Auto-Reply',
+          detail,
           actor: commenter,
           timestamp: ts,
           unread: isUnread(id, ts),
-          meta: { status: 'sent', keyword: d.triggerKeyword || undefined, channel: isDm ? 'DM' : 'COMMENT' }
+          meta: { status: 'sent', keyword: d.triggerKeyword || undefined, channel: isDm || isManualDm ? 'DM' : 'COMMENT' }
         });
       } else if (d.status === 'rate_limited') {
         items.push({
@@ -3935,6 +3921,21 @@ async function setCommentHidden(
   try {
     await axios.post(`${graphBase}/${commentId}`, null, {
       params: { hide: hide ? 'true' : 'false', access_token: accessToken }
+    });
+    return { success: true };
+  } catch (error: any) {
+    return { success: false, error: error.response?.data?.error?.message || error.message };
+  }
+}
+
+async function deleteInstagramComment(
+  commentId: string,
+  accessToken: string,
+  graphBase = 'https://graph.facebook.com/v19.0'
+): Promise<{ success: boolean; error?: string }> {
+  try {
+    await axios.delete(`${graphBase}/${commentId}`, {
+      params: { access_token: accessToken }
     });
     return { success: true };
   } catch (error: any) {
@@ -4431,6 +4432,26 @@ app.post('/api/engagement/hide', verifyFirebaseToken, async (req: any, res) => {
     res.json({ success: true, hidden: hide });
   } catch (error: any) {
     res.status(500).json({ error: 'Failed to update comment visibility', details: error.message });
+  }
+});
+
+app.delete('/api/engagement/comments/:commentId', verifyFirebaseToken, async (req: any, res) => {
+  const firebaseUid = req.firebaseUid;
+  const commentId = String(req.params.commentId || '').trim();
+  if (!commentId) {
+    return res.status(400).json({ error: 'commentId is required' });
+  }
+  try {
+    const userData = await getUserData(firebaseUid);
+    if (!userData || !userData.instagramAccessToken || !userData.instagramUserId) {
+      return res.status(400).json({ error: 'Instagram account not connected' });
+    }
+    const result = await deleteInstagramComment(commentId, userData.instagramAccessToken, getInstagramGraphBase(userData));
+    if (!result.success) return res.status(502).json({ error: result.error || 'Failed to delete comment on Instagram' });
+    db.collection('instagramComments').doc(commentId).delete().catch(() => {});
+    res.json({ success: true, deletedId: commentId });
+  } catch (error: any) {
+    res.status(500).json({ error: 'Failed to delete comment', details: error.message });
   }
 });
 

@@ -9,6 +9,7 @@ import {
   Clock,
   X,
   Send,
+  Save,
   CheckCircle2,
   Zap,
   Trash2,
@@ -139,12 +140,19 @@ export default function PostScheduler() {
 
   const handleSchedule = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (totalAssets === 0 || !scheduledDate || !scheduledTime) return;
+    if (totalAssets === 0) return;
+    if (autoPublish && (!scheduledDate || !scheduledTime)) return;
 
-    const scheduledDateObj = new Date(`${scheduledDate}T${scheduledTime}`);
-    if (Number.isNaN(scheduledDateObj.getTime())) {
-      setModalError('Please choose a valid date and time.');
-      return;
+    let scheduledDateObj: Date;
+    if (autoPublish) {
+      scheduledDateObj = new Date(`${scheduledDate}T${scheduledTime}`);
+      if (Number.isNaN(scheduledDateObj.getTime())) {
+        setModalError('Please choose a valid date and time.');
+        return;
+      }
+    } else {
+      const candidate = scheduledDate && scheduledTime ? new Date(`${scheduledDate}T${scheduledTime}`) : new Date();
+      scheduledDateObj = Number.isNaN(candidate.getTime()) ? new Date() : candidate;
     }
 
     if (enableAutoEng) {
@@ -268,7 +276,10 @@ export default function PostScheduler() {
     }
   };
 
-  const statusBadge = (status: ScheduledPost['status']) => {
+  const statusBadge = (status: ScheduledPost['status'], isDraft = false) => {
+    if (isDraft) {
+      return 'bg-white/10 text-white/70 border-white/20';
+    }
     switch (status) {
       case 'published':
         return 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30';
@@ -582,7 +593,7 @@ export default function PostScheduler() {
           <div className="p-8 glass-darker rounded-3xl border border-white/10 space-y-8">
             <h3 className="text-sm font-bold text-white uppercase tracking-[0.2em]">Deployment</h3>
 
-            <div className="space-y-6">
+            <div className={clsx('space-y-6 transition-opacity', !autoPublish && 'opacity-40 pointer-events-none select-none')}>
               <div className="space-y-3">
                 <label className="text-[10px] font-bold text-white/40 uppercase tracking-widest">Post Date</label>
                 <div className="relative">
@@ -590,8 +601,9 @@ export default function PostScheduler() {
                   <input
                     type="date"
                     value={scheduledDate}
+                    disabled={!autoPublish}
                     onChange={(e) => setScheduledDate(e.target.value)}
-                    className="w-full bg-white/5 border border-white/5 rounded-xl pl-12 pr-4 py-4 outline-none text-white font-medium focus:bg-white/10 transition-colors"
+                    className="w-full bg-white/5 border border-white/5 rounded-xl pl-12 pr-4 py-4 outline-none text-white font-medium focus:bg-white/10 transition-colors disabled:cursor-not-allowed"
                   />
                 </div>
               </div>
@@ -603,8 +615,9 @@ export default function PostScheduler() {
                   <input
                     type="time"
                     value={scheduledTime}
+                    disabled={!autoPublish}
                     onChange={(e) => setScheduledTime(e.target.value)}
-                    className="w-full bg-white/5 border border-white/5 rounded-xl pl-12 pr-4 py-4 outline-none text-white font-medium focus:bg-white/10 transition-colors"
+                    className="w-full bg-white/5 border border-white/5 rounded-xl pl-12 pr-4 py-4 outline-none text-white font-medium focus:bg-white/10 transition-colors disabled:cursor-not-allowed"
                   />
                 </div>
               </div>
@@ -637,7 +650,7 @@ export default function PostScheduler() {
             <button
               type="button"
               onClick={handleSchedule}
-              disabled={submitting || totalAssets === 0 || !scheduledDate || !scheduledTime}
+              disabled={submitting || totalAssets === 0 || (autoPublish && (!scheduledDate || !scheduledTime))}
               className="w-full bg-white hover:scale-[1.02] active:scale-[0.98] disabled:opacity-30 disabled:hover:scale-100 disabled:cursor-not-allowed text-indigo-900 py-5 rounded-2xl font-black text-sm uppercase tracking-[0.2em] transition-all shadow-xl shadow-white/10 flex items-center justify-center gap-3"
             >
               {submitting ? (
@@ -646,11 +659,15 @@ export default function PostScheduler() {
                 </>
               ) : isSuccess ? (
                 <>
-                  <CheckCircle2 className="w-5 h-5" /> Locked In
+                  <CheckCircle2 className="w-5 h-5" /> {autoPublish ? 'Locked In' : 'Saved as Draft'}
+                </>
+              ) : autoPublish ? (
+                <>
+                  <Send className="w-5 h-5" /> Schedule Mission
                 </>
               ) : (
                 <>
-                  <Send className="w-5 h-5" /> Schedule Mission
+                  <Save className="w-5 h-5" /> Save as Draft
                 </>
               )}
             </button>
@@ -686,6 +703,7 @@ export default function PostScheduler() {
           <div className="space-y-3">
             {scheduledPosts.map((post) => {
               const firstMedia = post.mediaItems?.[0];
+              const isDraft = post.status === 'scheduled' && post.autoPublish === false;
               const scheduledLocal = post.scheduledAt ? new Date(post.scheduledAt).toLocaleString() : '—';
               return (
                 <div
@@ -704,8 +722,8 @@ export default function PostScheduler() {
                     </div>
                     <div className="min-w-0">
                       <div className="flex items-center gap-2 flex-wrap">
-                        <span className={clsx('text-[10px] px-2.5 py-0.5 rounded-full font-bold uppercase border', statusBadge(post.status))}>
-                          {post.status}
+                        <span className={clsx('text-[10px] px-2.5 py-0.5 rounded-full font-bold uppercase border', statusBadge(post.status, isDraft))}>
+                          {isDraft ? 'draft' : post.status}
                         </span>
                         <span className="text-[10px] px-2 py-0.5 rounded bg-white/5 text-white/60 font-bold uppercase">
                           {post.mediaType}
@@ -724,7 +742,9 @@ export default function PostScheduler() {
                       <p className="text-sm text-white font-medium mt-1 line-clamp-1">
                         {post.caption || (post.mediaType === 'STORIES' ? 'Instagram Story' : 'No caption')}
                       </p>
-                      <p className="text-xs text-white/40 mt-0.5">Scheduled for: {scheduledLocal}</p>
+                      <p className="text-xs text-white/40 mt-0.5">
+                        {isDraft ? 'Saved as draft — click Publish Now to post' : `Scheduled for: ${scheduledLocal}`}
+                      </p>
                       {post.errorMessage && (
                         <p className="text-xs text-red-400 mt-1">Error: {post.errorMessage}</p>
                       )}

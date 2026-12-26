@@ -56,8 +56,8 @@ export function useActivityLogs(limit = 60): UseActivityLogsResult {
         activityCache.set(currentUid, next);
         setError(null);
 
-        // Skip React state update if nothing changed (prevents unnecessary re-renders)
-        if (fingerprintRef.current !== next.fingerprint || !hasDataRef.current) {
+        // Skip React state update on background polls if nothing changed; always update on manual refresh
+        if (options.showSyncIndicator || fingerprintRef.current !== next.fingerprint || !hasDataRef.current) {
           fingerprintRef.current = next.fingerprint;
           hasDataRef.current = true;
           setData(next);

@@ -11,6 +11,7 @@ import {
   Instagram,
   EyeOff,
   Eye,
+  Trash2,
   Mail,
   ExternalLink,
   Sliders,
@@ -83,6 +84,7 @@ interface EngagementCommentCardProps {
     mode: ReplyChannelMode;
   }) => Promise<any>;
   onToggleHide: (commentId: string, hide: boolean) => Promise<void>;
+  onDelete: (commentId: string, parentCommentId?: string) => Promise<void>;
   onToggleResolve: (commentId: string, resolved: boolean) => Promise<void>;
   onFeedback: (type: 'success' | 'error', message: string) => void;
 }
@@ -93,6 +95,7 @@ const EngagementCommentCard = React.memo(function EngagementCommentCard({
   nowMs,
   onReply,
   onToggleHide,
+  onDelete,
   onToggleResolve,
   onFeedback
 }: EngagementCommentCardProps) {
@@ -106,6 +109,8 @@ const EngagementCommentCard = React.memo(function EngagementCommentCard({
   const [isGenerating, setIsGenerating] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [isModerating, setIsModerating] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [deletingReplyId, setDeletingReplyId] = useState<string | null>(null);
 
   useEffect(() => {
     setTone(brandVoice.defaultTone || 'friendly');
@@ -180,6 +185,35 @@ const EngagementCommentCard = React.memo(function EngagementCommentCard({
       onFeedback('error', err.message || 'Could not update comment visibility');
     } finally {
       setIsModerating(false);
+    }
+  };
+
+  const handleDeleteComment = async () => {
+    setIsModerating(true);
+    try {
+      await onDelete(comment.id);
+      onFeedback('success', 'Comment permanently deleted from Instagram');
+    } catch (err: any) {
+      onFeedback('error', err.message || 'Could not delete comment on Instagram');
+      setConfirmingDelete(false);
+    } finally {
+      setIsModerating(false);
+    }
+  };
+
+  const handleDeleteReply = async (replyId: string) => {
+    if (!replyId || replyId.startsWith('local_')) {
+      onFeedback('error', 'Refresh the inbox to sync this reply ID before deleting');
+      return;
+    }
+    setDeletingReplyId(replyId);
+    try {
+      await onDelete(replyId, comment.id);
+      onFeedback('success', 'Reply deleted from Instagram');
+    } catch (err: any) {
+      onFeedback('error', err.message || 'Could not delete reply on Instagram');
+    } finally {
+      setDeletingReplyId(null);
     }
   };
 
@@ -297,10 +331,21 @@ const EngagementCommentCard = React.memo(function EngagementCommentCard({
         {comment.replies.length > 0 && (
           <div className="space-y-2 pl-3 border-l-2 border-indigo-500/30">
             {comment.replies.slice(-2).map((rep) => (
-              <div key={rep.id} className="text-xs bg-white/[0.03] rounded-xl p-2.5">
+              <div key={rep.id} className="text-xs bg-white/[0.03] rounded-xl p-2.5 group/reply">
                 <div className="flex items-center justify-between gap-2 mb-0.5">
                   <span className="font-bold text-indigo-300">@{rep.username}</span>
-                  <span className="text-[9px] text-white/30">{formatRelativeTime(rep.timestamp, nowMs)}</span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[9px] text-white/30">{formatRelativeTime(rep.timestamp, nowMs)}</span>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteReply(rep.id)}
+                      disabled={deletingReplyId === rep.id}
+                      className="p-1 rounded-md text-white/30 hover:text-rose-400 hover:bg-rose-500/15 transition-colors disabled:opacity-40"
+                      title="Delete this reply on Instagram"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
                 </div>
                 <p className="text-white/70 break-words">{rep.text}</p>
               </div>
@@ -334,6 +379,37 @@ const EngagementCommentCard = React.memo(function EngagementCommentCard({
               {comment.hidden ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
               {comment.hidden ? 'Unhide' : 'Hide'}
             </button>
+            {confirmingDelete ? (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={handleDeleteComment}
+                  disabled={isModerating}
+                  className="px-2.5 py-1.5 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-500 text-white transition-colors disabled:opacity-40"
+                >
+                  {isModerating ? 'Deleting...' : 'Confirm Delete'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmingDelete(false)}
+                  disabled={isModerating}
+                  className="px-2 py-1.5 rounded-xl text-xs font-semibold bg-white/5 hover:bg-white/10 text-white/60 hover:text-white transition-colors"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmingDelete(true)}
+                disabled={isModerating}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-white/5 hover:bg-rose-500/20 text-white/55 hover:text-rose-300 transition-colors disabled:opacity-40"
+                title="Delete comment on Instagram"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Delete
+              </button>
+            )}
           </div>
 
           <button
@@ -471,6 +547,7 @@ export default function EngagementGrid() {
     refresh,
     replyToComment,
     toggleHide,
+    deleteComment,
     toggleResolve,
     updateBrandVoice
   } = useEngagementInbox();
@@ -863,6 +940,7 @@ export default function EngagementGrid() {
               nowMs={nowMs}
               onReply={replyToComment}
               onToggleHide={toggleHide}
+              onDelete={deleteComment}
               onToggleResolve={toggleResolve}
               onFeedback={showFeedback}
             />

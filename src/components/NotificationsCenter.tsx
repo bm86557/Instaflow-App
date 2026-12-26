@@ -336,7 +336,7 @@ export default function NotificationsCenter() {
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
           <button
             onClick={handleRefresh}
             disabled={isSyncing}
@@ -357,8 +357,8 @@ export default function NotificationsCenter() {
       </header>
 
       {/* Filter Pills + Search */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 p-3 glass rounded-2xl border border-white/10">
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-1 md:pb-0">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 p-3 glass rounded-2xl border border-white/10">
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar sm:flex-wrap sm:overflow-visible min-w-0">
           {FILTER_OPTIONS.map((opt) => {
             const count = filterCounts[opt.id] || 0;
             const active = activeFilter === opt.id;
@@ -367,7 +367,7 @@ export default function NotificationsCenter() {
                 key={opt.id}
                 onClick={() => handleFilterChange(opt.id)}
                 className={cn(
-                  'px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition-all flex items-center gap-1.5',
+                  'px-2.5 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap flex-shrink-0 transition-all flex items-center gap-1.5',
                   active
                     ? 'bg-indigo-500 text-white shadow-md shadow-indigo-500/25'
                     : 'text-white/55 hover:text-white hover:bg-white/5'
@@ -387,7 +387,7 @@ export default function NotificationsCenter() {
           })}
         </div>
 
-        <div className="relative md:w-60 flex-shrink-0">
+        <div className="relative w-full lg:w-52 flex-shrink-0">
           <Search className="w-3.5 h-3.5 text-white/35 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="text"
