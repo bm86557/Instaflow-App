@@ -737,6 +737,17 @@ export default function EngagementGrid() {
         </div>
       </header>
 
+      {/* API / Permission Warning Banner (e.g. Instagram Direct comments restricted) */}
+      {data?.warning && (
+        <div className="p-4 rounded-2xl border bg-amber-500/10 border-amber-500/30 text-amber-200 flex items-start gap-3 text-xs sm:text-sm">
+          <AlertCircle className="w-5 h-5 text-amber-400 flex-shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <p className="font-semibold text-amber-100">Instagram Comment Sync Notice</p>
+            <p className="text-amber-200/85 leading-relaxed">{data.warning}</p>
+          </div>
+        </div>
+      )}
+
       {/* Glassmorphic Toast Banner */}
       <AnimatePresence>
         {feedback && (

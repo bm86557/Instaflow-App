@@ -4110,34 +4110,57 @@ app.get('/api/engagement/inbox', verifyFirebaseToken, async (req: any, res) => {
     const postsWithComments = rawPosts.filter((p) => p?.id);
     const items: any[] = [];
     const batchSize = 5;
+    let firstCommentFetchError: string | null = null;
+    let ownerCommentsFiltered = 0;
+
+    // Progressive field sets so Instagram Direct (graph.instagram.com) degrades gracefully
+    // if Meta restricts nested replies, `from`, `hidden`, or `like_count` fields.
+    const commentFieldTiers =
+      authProvider === 'instagram'
+        ? [
+            'id,text,timestamp,from,username,hidden,like_count,replies{id,text,timestamp,username}',
+            'id,text,timestamp,username,hidden,like_count,replies{id,text,timestamp,username}',
+            'id,text,timestamp,username,hidden,like_count',
+            'id,text,timestamp,username',
+            'id,text,timestamp'
+          ]
+        : [
+            'id,text,timestamp,from,username,hidden,like_count,replies{id,text,timestamp,username,from}',
+            'id,text,timestamp,from,username,hidden,like_count',
+            'id,text,timestamp,username'
+          ];
 
     for (let i = 0; i < postsWithComments.length; i += batchSize) {
       const batch = postsWithComments.slice(i, i + batchSize);
       const batchResults = await Promise.all(
         batch.map(async (post) => {
-          try {
-            const cRes = await axios.get(`${graphBase}/${post.id}/comments`, {
-              params: {
-                fields: 'id,text,timestamp,from,username,hidden,like_count,replies{id,text,timestamp,username,from}',
-                limit: 25,
-                access_token: instagramAccessToken
-              }
-            });
-            return { post, comments: cRes.data?.data || [] };
-          } catch {
+          let lastErrMsg: string | null = null;
+          for (const fields of commentFieldTiers) {
             try {
-              const fallbackRes = await axios.get(`${graphBase}/${post.id}/comments`, {
+              const cRes = await axios.get(`${graphBase}/${post.id}/comments`, {
                 params: {
-                  fields: 'id,text,timestamp,from,username,hidden,like_count',
+                  fields,
                   limit: 25,
                   access_token: instagramAccessToken
                 }
               });
-              return { post, comments: fallbackRes.data?.data || [] };
-            } catch {
-              return { post, comments: [] };
+              return { post, comments: cRes.data?.data || [] };
+            } catch (err: any) {
+              lastErrMsg =
+                err.response?.data?.error?.message ||
+                err.response?.data?.error_message ||
+                err.message ||
+                'Unknown Meta API error';
             }
           }
+          if (lastErrMsg) {
+            console.warn(
+              `[Engagement] Failed to fetch comments for post ${post.id} (${authProvider}):`,
+              lastErrMsg
+            );
+            if (!firstCommentFetchError) firstCommentFetchError = lastErrMsg;
+          }
+          return { post, comments: [] };
         })
       );
 
@@ -4145,7 +4168,10 @@ app.get('/api/engagement/inbox', verifyFirebaseToken, async (req: any, res) => {
         for (const c of comments) {
           if (!c?.id) continue;
           const commenterUsername = c.from?.username || c.username || 'instagram_user';
-          if (username && commenterUsername.toLowerCase() === username.toLowerCase()) continue;
+          if (username && commenterUsername.toLowerCase() === username.toLowerCase()) {
+            ownerCommentsFiltered++;
+            continue;
+          }
 
           const cid = String(c.id);
           const replies: any[] = Array.isArray(c.replies?.data)
@@ -4198,9 +4224,22 @@ app.get('/api/engagement/inbox', verifyFirebaseToken, async (req: any, res) => {
       timestamp: p.timestamp || null
     }));
 
+    const totalReportedComments = posts.reduce((sum, p) => sum + p.commentsCount, 0);
+    let warning: string | null = null;
+    if (items.length === 0 && firstCommentFetchError) {
+      warning = `Instagram API (${authProvider === 'instagram' ? 'Instagram Direct' : 'Facebook Page'}) returned an error while loading comments: ${firstCommentFetchError}`;
+    } else if (
+      items.length === 0 &&
+      authProvider === 'instagram' &&
+      totalReportedComments > ownerCommentsFiltered
+    ) {
+      warning =
+        'Instagram reports comments on your posts, but none were returned via Instagram Direct. Please reconnect and ensure "Manage comments" (instagram_business_manage_comments) is granted, or check that your Meta app is Live / commenters are Instagram Testers.';
+    }
+
     const unrepliedCount = items.reduce((sum, item) => sum + (item.status === 'unreplied' && !item.resolved ? 1 : 0), 0);
     const voiceHash = `${brandVoice.businessName}|${brandVoice.defaultTone}|${brandVoice.brandDescription.length}`;
-    const fingerprint = `${currentIgId}|${items.length}|${unrepliedCount}|${items[0]?.id || 'none'}|${items[0]?.timestamp || '0'}|${resolvedSet.size}|${voiceHash}`;
+    const fingerprint = `${authProvider}|${currentIgId}|${items.length}|${unrepliedCount}|${items[0]?.id || 'none'}|${items[0]?.timestamp || '0'}|${resolvedSet.size}|${voiceHash}|${warning || ''}`;
 
     res.json({
       success: true,
@@ -4208,6 +4247,7 @@ app.get('/api/engagement/inbox', verifyFirebaseToken, async (req: any, res) => {
       brandVoice,
       posts,
       items,
+      warning,
       fingerprint,
       syncedAt: new Date().toISOString()
     });

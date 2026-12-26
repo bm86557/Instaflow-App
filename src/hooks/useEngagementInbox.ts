@@ -14,7 +14,7 @@ import {
   saveBrandVoice
 } from '../services/engagementService';
 
-const POLL_INTERVAL_MS = 30_000;
+const POLL_INTERVAL_MS = 15_000;
 
 // Module-level SWR cache keyed by Firebase UID (instant render on tab revisit)
 const inboxCache = new Map<string, EngagementInboxResponse>();

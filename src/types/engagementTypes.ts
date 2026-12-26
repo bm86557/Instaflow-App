@@ -57,6 +57,7 @@ export interface EngagementInboxResponse {
   brandVoice: BrandVoiceConfig;
   posts: EngagementPostSummary[];
   items: EngagementComment[];
+  warning?: string | null;
   fingerprint: string;
   syncedAt: string;
 }
