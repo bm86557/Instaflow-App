@@ -1770,6 +1770,128 @@ app.get('/api/auth/instagram-direct/callback', async (req, res) => {
   }
 });
 
+function parseMetaSignedRequest(signedRequest?: unknown): { user_id?: string; [key: string]: any } | null {
+  if (typeof signedRequest !== 'string' || !signedRequest.includes('.')) return null;
+  const [encodedSig, payload] = signedRequest.split('.', 2);
+  if (!encodedSig || !payload) return null;
+
+  const secrets = [
+    process.env.INSTAGRAM_APP_SECRET?.trim(),
+    process.env.FACEBOOK_APP_SECRET?.trim()
+  ].filter((s): s is string => Boolean(s));
+
+  if (secrets.length > 0) {
+    const valid = secrets.some((secret) => {
+      const expected = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
+      return timingSafeCompare(encodedSig, expected);
+    });
+    if (!valid) return null;
+  }
+
+  try {
+    return JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+}
+
+async function clearInstagramDataForIgUserId(igUserId: string) {
+  const snap = await db.collection('users').where('instagramUserId', '==', igUserId).get();
+  await Promise.all(
+    snap.docs.map((doc) =>
+      doc.ref.set(
+        {
+          instagramAccessToken: null,
+          instagramUserId: null,
+          instagramUsername: null,
+          instagramProfilePictureUrl: null,
+          instagramAuthProvider: null,
+          tokenExpiresAt: null,
+          tokenExpiresInSeconds: null,
+          updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        },
+        { merge: true }
+      )
+    )
+  );
+  return snap.size;
+}
+
+// Meta Deauthorize Callback (Instagram Business Login)
+app.get('/api/auth/instagram-direct/deauthorize', (_req, res) => {
+  res.status(200).json({ status: 'ok', endpoint: 'instagram-direct-deauthorize' });
+});
+
+app.post('/api/auth/instagram-direct/deauthorize', async (req, res) => {
+  try {
+    const signedRequest = req.body?.signed_request;
+    const parsed = parseMetaSignedRequest(signedRequest);
+    if (signedRequest && !parsed) {
+      return res.status(400).json({ error: 'Invalid signed_request' });
+    }
+    if (parsed?.user_id) {
+      const cleared = await clearInstagramDataForIgUserId(String(parsed.user_id));
+      console.log(`[Instagram Deauthorize] Cleared connection for IG user ${parsed.user_id} (${cleared} doc(s))`);
+    }
+    res.status(200).json({ success: true });
+  } catch (error: any) {
+    console.error('[Instagram Deauthorize] Error:', error.message);
+    res.status(500).json({ error: 'Failed to process deauthorization' });
+  }
+});
+
+// Meta Data Deletion Request Callback (Instagram Business Login)
+app.get('/api/auth/instagram-direct/data-deletion', (_req, res) => {
+  res.status(200).json({ status: 'ok', endpoint: 'instagram-direct-data-deletion' });
+});
+
+app.post('/api/auth/instagram-direct/data-deletion', async (req, res) => {
+  try {
+    const signedRequest = req.body?.signed_request;
+    const parsed = parseMetaSignedRequest(signedRequest);
+    if (signedRequest && !parsed) {
+      return res.status(400).json({ error: 'Invalid signed_request' });
+    }
+
+    const confirmationCode = `del_${crypto.randomBytes(8).toString('hex')}`;
+    const igUserId = parsed?.user_id ? String(parsed.user_id) : null;
+
+    if (igUserId) {
+      await clearInstagramDataForIgUserId(igUserId);
+    }
+
+    await db.collection('dataDeletionRequests').doc(confirmationCode).set({
+      confirmationCode,
+      instagramUserId: igUserId,
+      status: 'completed',
+      createdAt: admin.firestore.FieldValue.serverTimestamp()
+    });
+
+    const appUrl = resolvePublicAppUrl(req).replace(/\/+$/, '');
+    res.status(200).json({
+      url: `${appUrl}/api/auth/instagram-direct/data-deletion-status?code=${encodeURIComponent(confirmationCode)}`,
+      confirmation_code: confirmationCode
+    });
+  } catch (error: any) {
+    console.error('[Instagram Data Deletion] Error:', error.message);
+    res.status(500).json({ error: 'Failed to process data deletion request' });
+  }
+});
+
+app.get('/api/auth/instagram-direct/data-deletion-status', (req, res) => {
+  const code = escapeHtml(String(req.query.code || 'N/A'));
+  res.status(200).send(`<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>InstaFlow Data Deletion Status</title></head>
+<body style="font-family:system-ui,sans-serif;max-width:560px;margin:64px auto;padding:24px;color:#111;">
+  <h2>Instagram Data Deletion Confirmed</h2>
+  <p>Your Instagram tokens and profile data associated with InstaFlow have been deleted.</p>
+  <p><strong>Confirmation Code:</strong> <code>${code}</code></p>
+  <p><strong>Status:</strong> Completed</p>
+</body>
+</html>`);
+});
+
 // Logout
 app.post('/api/auth/logout', (req: any, res) => {
   req.session = null;
