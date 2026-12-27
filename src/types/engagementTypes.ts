@@ -1,7 +1,7 @@
 export type CommentIntent = 'lead' | 'question' | 'support' | 'positive' | 'general';
 export type ReplyTone = 'friendly' | 'professional' | 'sales' | 'supportive';
 export type ReplyChannelMode = 'comment' | 'dm' | 'both';
-export type EngagementFilter = 'all' | 'unreplied' | 'priority' | 'replied' | 'auto_replied' | 'resolved';
+export type EngagementFilter = 'all' | 'unreplied' | 'priority' | 'replied' | 'auto_replied' | 'resolved' | 'hidden';
 
 export interface CommentReplyItem {
   id: string;

@@ -4209,6 +4209,10 @@ app.get('/api/engagement/inbox', verifyFirebaseToken, async (req: any, res) => {
     const rawPosts: any[] = mediaRes.data?.data || [];
     const stateData = stateDoc.exists ? stateDoc.data() || {} : {};
     const resolvedSet = new Set<string>(Array.isArray(stateData.resolvedIds) ? stateData.resolvedIds : []);
+    const hiddenCommentsMap: Record<string, any> =
+      stateData.hiddenComments && typeof stateData.hiddenComments === 'object'
+        ? stateData.hiddenComments
+        : {};
     const brandVoice = {
       businessName: stateData.brandVoice?.businessName || username || '',
       brandDescription: stateData.brandVoice?.brandDescription || '',
@@ -4336,6 +4340,30 @@ app.get('/api/engagement/inbox', verifyFirebaseToken, async (req: any, res) => {
       }
     }
 
+    // Merge back any hidden comments that Instagram's GET /comments omits once hidden,
+    // so users can always see hidden comments in the "Hidden" tab and unhide them.
+    const liveIds = new Set(items.map((it) => it.id));
+    for (const [hidId, snap] of Object.entries(hiddenCommentsMap)) {
+      if (!hidId || !snap || liveIds.has(hidId)) continue;
+      items.push({
+        id: String(hidId),
+        mediaId: String(snap.mediaId || ''),
+        postCaption: String(snap.postCaption || ''),
+        postImageUrl: snap.postImageUrl || null,
+        postPermalink: snap.postPermalink || null,
+        username: String(snap.username || 'instagram_user'),
+        text: String(snap.text || ''),
+        timestamp: String(snap.timestamp || new Date().toISOString()),
+        likeCount: Number(snap.likeCount || 0),
+        hidden: true,
+        resolved: resolvedSet.has(String(hidId)),
+        status: snap.status || 'unreplied',
+        dmSent: Boolean(snap.dmSent),
+        intent: snap.intent || classifyCommentIntent(String(snap.text || '')),
+        replies: Array.isArray(snap.replies) ? snap.replies : []
+      });
+    }
+
     items.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
 
     const posts = postsWithComments.map((p) => ({
@@ -4360,8 +4388,9 @@ app.get('/api/engagement/inbox', verifyFirebaseToken, async (req: any, res) => {
     }
 
     const unrepliedCount = items.reduce((sum, item) => sum + (item.status === 'unreplied' && !item.resolved ? 1 : 0), 0);
+    const hiddenCount = items.reduce((sum, item) => sum + (item.hidden ? 1 : 0), 0);
     const voiceHash = `${brandVoice.businessName}|${brandVoice.defaultTone}|${brandVoice.brandDescription.length}`;
-    const fingerprint = `${authProvider}|${currentIgId}|${items.length}|${unrepliedCount}|${items[0]?.id || 'none'}|${items[0]?.timestamp || '0'}|${resolvedSet.size}|${voiceHash}|${warning || ''}`;
+    const fingerprint = `${authProvider}|${currentIgId}|${items.length}|${unrepliedCount}|${hiddenCount}|${items[0]?.id || 'none'}|${items[0]?.timestamp || '0'}|${resolvedSet.size}|${voiceHash}|${warning || ''}`;
 
     res.json({
       success: true,
@@ -4580,7 +4609,7 @@ app.post('/api/engagement/ai-suggest', verifyFirebaseToken, async (req: any, res
 
 app.post('/api/engagement/hide', verifyFirebaseToken, async (req: any, res) => {
   const firebaseUid = req.firebaseUid;
-  const { commentId, hide } = req.body || {};
+  const { commentId, hide, commentSnapshot } = req.body || {};
   if (!commentId || typeof hide !== 'boolean') {
     return res.status(400).json({ error: 'commentId and boolean hide are required' });
   }
@@ -4589,8 +4618,48 @@ app.post('/api/engagement/hide', verifyFirebaseToken, async (req: any, res) => {
     if (!userData || !userData.instagramAccessToken || !userData.instagramUserId) {
       return res.status(400).json({ error: 'Instagram account not connected' });
     }
-    const result = await setCommentHidden(String(commentId), hide, userData.instagramAccessToken, getInstagramGraphBase(userData));
+    const cid = String(commentId);
+    const currentIgId = String(userData.instagramUserId);
+    const result = await setCommentHidden(cid, hide, userData.instagramAccessToken, getInstagramGraphBase(userData));
     if (!result.success) return res.status(502).json({ error: result.error || 'Failed to update comment visibility' });
+
+    const stateRef = db.collection('users').doc(firebaseUid).collection('engagementState').doc(currentIgId);
+    if (hide && commentSnapshot && typeof commentSnapshot === 'object') {
+      await stateRef.set(
+        {
+          instagramUserId: currentIgId,
+          hiddenComments: {
+            [cid]: {
+              id: cid,
+              mediaId: String(commentSnapshot.mediaId || ''),
+              postCaption: String(commentSnapshot.postCaption || '').slice(0, 400),
+              postImageUrl: commentSnapshot.postImageUrl || null,
+              postPermalink: commentSnapshot.postPermalink || null,
+              username: String(commentSnapshot.username || 'instagram_user'),
+              text: String(commentSnapshot.text || '').slice(0, 1000),
+              timestamp: String(commentSnapshot.timestamp || new Date().toISOString()),
+              likeCount: Number(commentSnapshot.likeCount || 0),
+              status: commentSnapshot.status || 'unreplied',
+              dmSent: Boolean(commentSnapshot.dmSent),
+              intent: commentSnapshot.intent || 'general',
+              replies: Array.isArray(commentSnapshot.replies) ? commentSnapshot.replies.slice(0, 10) : []
+            }
+          },
+          updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        },
+        { merge: true }
+      );
+    } else if (!hide) {
+      await stateRef.set(
+        {
+          instagramUserId: currentIgId,
+          hiddenComments: { [cid]: admin.firestore.FieldValue.delete() },
+          updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        },
+        { merge: true }
+      );
+    }
+
     res.json({ success: true, hidden: hide });
   } catch (error: any) {
     res.status(500).json({ error: 'Failed to update comment visibility', details: error.message });
@@ -4608,9 +4677,16 @@ app.delete('/api/engagement/comments/:commentId', verifyFirebaseToken, async (re
     if (!userData || !userData.instagramAccessToken || !userData.instagramUserId) {
       return res.status(400).json({ error: 'Instagram account not connected' });
     }
+    const currentIgId = String(userData.instagramUserId);
     const result = await deleteInstagramComment(commentId, userData.instagramAccessToken, getInstagramGraphBase(userData));
     if (!result.success) return res.status(502).json({ error: result.error || 'Failed to delete comment on Instagram' });
     db.collection('instagramComments').doc(commentId).delete().catch(() => {});
+    db.collection('users')
+      .doc(firebaseUid)
+      .collection('engagementState')
+      .doc(currentIgId)
+      .set({ hiddenComments: { [commentId]: admin.firestore.FieldValue.delete() } }, { merge: true })
+      .catch(() => {});
     res.json({ success: true, deletedId: commentId });
   } catch (error: any) {
     res.status(500).json({ error: 'Failed to delete comment', details: error.message });

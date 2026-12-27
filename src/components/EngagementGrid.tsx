@@ -53,7 +53,8 @@ const FILTER_TABS: Array<{ id: EngagementFilter; label: string }> = [
   { id: 'priority', label: 'Leads & Questions' },
   { id: 'replied', label: 'Replied' },
   { id: 'auto_replied', label: 'Auto-Replied' },
-  { id: 'resolved', label: 'Resolved' }
+  { id: 'resolved', label: 'Resolved' },
+  { id: 'hidden', label: 'Hidden' }
 ];
 
 function formatRelativeTime(iso: string, nowMs: number): string {
@@ -373,7 +374,12 @@ const EngagementCommentCard = React.memo(function EngagementCommentCard({
             <button
               onClick={handleHideClick}
               disabled={isModerating}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-white/5 hover:bg-white/10 text-white/55 hover:text-white transition-colors disabled:opacity-40"
+              className={cn(
+                'flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold transition-colors disabled:opacity-40',
+                comment.hidden
+                  ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/35'
+                  : 'bg-white/5 hover:bg-white/10 text-white/55 hover:text-white'
+              )}
               title={comment.hidden ? 'Unhide comment on Instagram' : 'Hide comment on Instagram'}
             >
               {comment.hidden ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
@@ -595,9 +601,11 @@ export default function EngagementGrid() {
       priority: 0,
       replied: 0,
       auto_replied: 0,
-      resolved: 0
+      resolved: 0,
+      hidden: 0
     };
     for (const item of items) {
+      if (item.hidden) counts.hidden += 1;
       if (item.resolved) counts.resolved += 1;
       if (item.status === 'unreplied' && !item.resolved) counts.unreplied += 1;
       if ((item.intent === 'lead' || item.intent === 'question' || item.intent === 'support') && !item.resolved) {
@@ -624,6 +632,7 @@ export default function EngagementGrid() {
       if (activeFilter === 'replied' && item.status !== 'replied') return false;
       if (activeFilter === 'auto_replied' && item.status !== 'auto_replied') return false;
       if (activeFilter === 'resolved' && !item.resolved) return false;
+      if (activeFilter === 'hidden' && !item.hidden) return false;
       if (!q) return true;
       return (
         item.username.toLowerCase().includes(q) ||

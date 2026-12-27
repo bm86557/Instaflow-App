@@ -66,12 +66,16 @@ export async function fetchAiReplySuggestions(payload: {
   return data;
 }
 
-export async function toggleCommentHidden(commentId: string, hide: boolean): Promise<{ success: boolean; hidden: boolean }> {
+export async function toggleCommentHidden(
+  commentId: string,
+  hide: boolean,
+  commentSnapshot?: Record<string, any>
+): Promise<{ success: boolean; hidden: boolean }> {
   const headers = await getAuthHeaders();
   const res = await fetch('/api/engagement/hide', {
     method: 'POST',
     headers,
-    body: JSON.stringify({ commentId, hide })
+    body: JSON.stringify({ commentId, hide, commentSnapshot })
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'Failed to update comment visibility');

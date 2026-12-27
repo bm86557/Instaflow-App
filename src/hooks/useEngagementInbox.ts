@@ -145,8 +145,9 @@ export function useEngagementInbox() {
   );
 
   const toggleHide = useCallback(async (commentId: string, nextHide: boolean) => {
-    await toggleCommentHidden(commentId, nextHide);
     const currentUid = auth.currentUser?.uid;
+    const snapshot = (currentUid ? inboxCache.get(currentUid) : null)?.items.find((i) => i.id === commentId);
+    await toggleCommentHidden(commentId, nextHide, nextHide ? snapshot : undefined);
     setData((prev) => {
       if (!prev) return prev;
       const updated: EngagementInboxResponse = {
