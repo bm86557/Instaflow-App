@@ -8,6 +8,10 @@ const POLL_INTERVAL_MS = 15_000;
 // Module-level SWR cache keyed by Firebase UID so tab switches show cached data immediately
 const activityCache = new Map<string, ActivityLogResponse>();
 
+export function clearActivityLogsCache() {
+  activityCache.clear();
+}
+
 interface UseActivityLogsResult {
   data: ActivityLogResponse | null;
   isInitialLoading: boolean;

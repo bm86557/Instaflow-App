@@ -19,6 +19,10 @@ const POLL_INTERVAL_MS = 15_000;
 // Module-level SWR cache keyed by Firebase UID (instant render on tab revisit)
 const inboxCache = new Map<string, EngagementInboxResponse>();
 
+export function clearEngagementInboxCache() {
+  inboxCache.clear();
+}
+
 export function useEngagementInbox() {
   const uid = auth.currentUser?.uid || 'anonymous';
   const cached = inboxCache.get(uid) || null;

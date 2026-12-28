@@ -18,6 +18,8 @@ import Auth from './components/Auth';
 import LandingPage from './components/LandingPage';
 import { ThemeProvider } from './components/ThemeProvider';
 import { AnimatePresence, motion } from 'motion/react';
+import { clearEngagementInboxCache } from './hooks/useEngagementInbox';
+import { clearActivityLogsCache } from './hooks/useActivityLogs';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('dashboard');
@@ -25,6 +27,8 @@ export default function App() {
   const [firebaseUser, setFirebaseUser] = useState<any>(null);
 
   const [isConnected, setIsConnected] = useState<boolean | null>(null);
+  const [activeAccountKey, setActiveAccountKey] = useState<string | null>(null);
+  const [accountSwitchVersion, setAccountSwitchVersion] = useState<number>(0);
   const [isGuest, setIsGuest] = useState<boolean>(true);
   const [showAuth, setShowAuth] = useState(false);
 
@@ -46,6 +50,9 @@ export default function App() {
       setFirebaseUser(null);
       setIsGuest(true);
       setIsConnected(false);
+      setActiveAccountKey(null);
+      clearEngagementInboxCache();
+      clearActivityLogsCache();
     }
   });
 
@@ -70,14 +77,25 @@ export default function App() {
       const data = await response.json();
       console.log('[App] Instagram status:', data);
       setIsConnected(data.connected ?? data.isConnected);
+      setActiveAccountKey(data.activeAccountKey || data.instagramUserId || null);
     } else {
       console.error('[App] Failed to fetch Instagram status');
       setIsConnected(false);
+      setActiveAccountKey(null);
     }
   } catch (err) {
     console.error('[App] Error checking Instagram connection:', err);
     setIsConnected(false);
+    setActiveAccountKey(null);
   }
+};
+
+const handleAccountSwitch = (nextAccountKey: string | null, stillConnected: boolean) => {
+  clearEngagementInboxCache();
+  clearActivityLogsCache();
+  setActiveAccountKey(nextAccountKey);
+  setIsConnected(stillConnected);
+  setAccountSwitchVersion((v) => v + 1);
 };
 
 
@@ -163,12 +181,15 @@ export default function App() {
               />
               
               <div className={`transition-all duration-500 ${isSidebarCollapsed ? 'pl-20' : 'pl-[260px]'} min-h-screen flex flex-col`}>
-                <TopBar onDisconnect={() => setIsConnected(false)} />
+                <TopBar
+                  onDisconnect={() => handleAccountSwitch(null, false)}
+                  onAccountSwitch={handleAccountSwitch}
+                />
                 
                 <main className="p-8 flex-1 max-w-[1600px] w-full mx-auto">
                   <AnimatePresence mode="wait">
                     <motion.div
-                      key={activeTab}
+                      key={`${activeTab}:${activeAccountKey || 'none'}:${accountSwitchVersion}`}
                       initial={{ opacity: 0, x: 20 }}
                       animate={{ opacity: 1, x: 0 }}
                       exit={{ opacity: 0, x: -20 }}

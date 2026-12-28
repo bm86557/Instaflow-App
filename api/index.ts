@@ -280,6 +280,18 @@ function getInstagramGraphBase(userData?: { instagramAuthProvider?: string | nul
     : 'https://graph.facebook.com/v19.0';
 }
 
+function buildAccountKey(authProvider: 'facebook' | 'instagram', instagramUserId: string): string {
+  return `${authProvider}_${String(instagramUserId).trim()}`;
+}
+
+function accountTimestampToIso(val: any): string | null {
+  if (!val) return null;
+  if (typeof val === 'string') return val;
+  if (typeof val?.toDate === 'function') return val.toDate().toISOString();
+  if (typeof val?._seconds === 'number') return new Date(val._seconds * 1000).toISOString();
+  return null;
+}
+
 async function saveInstagramConnection(
   firebaseUid: string,
   accessToken: string,
@@ -293,12 +305,18 @@ async function saveInstagramConnection(
     username?: string | null;
     profilePictureUrl?: string | null;
   },
-  authProvider: 'facebook' | 'instagram' = 'facebook'
+  authProvider: 'facebook' | 'instagram' = 'facebook',
+  activate = true
 ) {
   try {
-    const userData: any = {
-      instagramAccessToken: encryptToken(accessToken),
-      instagramUserId: instagramUserId,
+    const cleanIgId = String(instagramUserId).trim();
+    const accountKey = buildAccountKey(authProvider, cleanIgId);
+    const encryptedToken = encryptToken(accessToken);
+
+    const accountRecord: any = {
+      accountKey,
+      instagramAccessToken: encryptedToken,
+      instagramUserId: cleanIgId,
       instagramAuthProvider: authProvider,
       connectedAt: admin.firestore.FieldValue.serverTimestamp(),
       updatedAt: admin.firestore.FieldValue.serverTimestamp()
@@ -306,32 +324,201 @@ async function saveInstagramConnection(
 
     if (instagramProfile) {
       if (typeof instagramProfile.username === 'string') {
-        userData.instagramUsername = instagramProfile.username;
+        accountRecord.instagramUsername = instagramProfile.username;
       }
       if (typeof instagramProfile.profilePictureUrl === 'string') {
-        userData.instagramProfilePictureUrl = instagramProfile.profilePictureUrl;
+        accountRecord.instagramProfilePictureUrl = instagramProfile.profilePictureUrl;
       }
     }
 
     if (tokenMeta) {
       if (typeof tokenMeta.tokenExpiresInSeconds === 'number') {
-        userData.tokenExpiresInSeconds = tokenMeta.tokenExpiresInSeconds;
+        accountRecord.tokenExpiresInSeconds = tokenMeta.tokenExpiresInSeconds;
       }
       if (tokenMeta.tokenType) {
-        userData.instagramTokenType = tokenMeta.tokenType;
+        accountRecord.instagramTokenType = tokenMeta.tokenType;
       }
       if (tokenMeta.tokenExpiresAt) {
-        userData.tokenExpiresAt = admin.firestore.Timestamp.fromDate(tokenMeta.tokenExpiresAt);
+        accountRecord.tokenExpiresAt = admin.firestore.Timestamp.fromDate(tokenMeta.tokenExpiresAt);
       }
     }
 
-    await db.collection('users').doc(firebaseUid).set(userData, { merge: true });
-    console.log('[Firestore] Instagram connection saved:', firebaseUid);
+    const userRef = db.collection('users').doc(firebaseUid);
+    await userRef.collection('connectedAccounts').doc(accountKey).set(accountRecord, { merge: true });
+
+    if (activate) {
+      await userRef.set(
+        {
+          ...accountRecord,
+          activeAccountKey: accountKey
+        },
+        { merge: true }
+      );
+    }
+
+    console.log('[Firestore] Instagram connection saved:', firebaseUid, accountKey, activate ? '(active)' : '(vault)');
     return true;
   } catch (error) {
     console.error('[Firestore] Error saving Instagram connection:', error);
     return false;
   }
+}
+
+async function listConnectedAccounts(firebaseUid: string) {
+  const userRef = db.collection('users').doc(firebaseUid);
+  const [userDoc, accSnap] = await Promise.all([
+    userRef.get(),
+    userRef.collection('connectedAccounts').get()
+  ]);
+
+  const rawUser = userDoc.exists ? userDoc.data() || {} : {};
+  const currentProvider: 'facebook' | 'instagram' =
+    rawUser.instagramAuthProvider === 'instagram' ? 'instagram' : 'facebook';
+  let activeAccountKey: string | null =
+    rawUser.activeAccountKey ||
+    (rawUser.instagramUserId ? buildAccountKey(currentProvider, String(rawUser.instagramUserId)) : null);
+
+  let docs = accSnap.docs;
+
+  if (docs.length === 0 && rawUser.instagramAccessToken && rawUser.instagramUserId) {
+    const legacyKey = buildAccountKey(currentProvider, String(rawUser.instagramUserId));
+    const legacyRecord: any = {
+      accountKey: legacyKey,
+      instagramAccessToken: rawUser.instagramAccessToken,
+      instagramUserId: String(rawUser.instagramUserId),
+      instagramUsername: rawUser.instagramUsername || null,
+      instagramProfilePictureUrl: rawUser.instagramProfilePictureUrl || null,
+      instagramAuthProvider: currentProvider,
+      tokenExpiresAt: rawUser.tokenExpiresAt || null,
+      tokenExpiresInSeconds: rawUser.tokenExpiresInSeconds ?? null,
+      instagramTokenType: rawUser.instagramTokenType || null,
+      connectedAt: rawUser.connectedAt || admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    };
+    await userRef.collection('connectedAccounts').doc(legacyKey).set(legacyRecord, { merge: true });
+    await userRef.set({ activeAccountKey: legacyKey }, { merge: true });
+    activeAccountKey = legacyKey;
+    const refreshed = await userRef.collection('connectedAccounts').get();
+    docs = refreshed.docs;
+  }
+
+  const accounts = docs
+    .map((doc) => {
+      const d = doc.data() || {};
+      const provider: 'facebook' | 'instagram' =
+        d.instagramAuthProvider === 'instagram' ? 'instagram' : 'facebook';
+      const key = String(d.accountKey || doc.id);
+      return {
+        accountKey: key,
+        instagramUserId: String(d.instagramUserId || ''),
+        username: d.instagramUsername || null,
+        profilePictureUrl: d.instagramProfilePictureUrl || null,
+        authProvider: provider,
+        isActive: Boolean(activeAccountKey && key === activeAccountKey),
+        connectedAt: accountTimestampToIso(d.connectedAt || d.updatedAt),
+        tokenExpiresAt: accountTimestampToIso(d.tokenExpiresAt)
+      };
+    })
+    .filter((a) => Boolean(a.instagramUserId))
+    .sort((a, b) => {
+      if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+      return (b.connectedAt || '').localeCompare(a.connectedAt || '');
+    });
+
+  return { activeAccountKey, accounts };
+}
+
+async function switchActiveAccount(firebaseUid: string, accountKey: string) {
+  const userRef = db.collection('users').doc(firebaseUid);
+  const accDoc = await userRef.collection('connectedAccounts').doc(accountKey).get();
+
+  if (!accDoc.exists) {
+    return { success: false, error: 'Saved account not found' };
+  }
+
+  const d = accDoc.data() || {};
+  if (!d.instagramAccessToken || !d.instagramUserId) {
+    return { success: false, error: 'Saved account is missing credentials. Please reconnect it.' };
+  }
+
+  const provider: 'facebook' | 'instagram' =
+    d.instagramAuthProvider === 'instagram' ? 'instagram' : 'facebook';
+
+  await userRef.set(
+    {
+      activeAccountKey: accountKey,
+      instagramAccessToken: d.instagramAccessToken,
+      instagramUserId: String(d.instagramUserId),
+      instagramUsername: d.instagramUsername || null,
+      instagramProfilePictureUrl: d.instagramProfilePictureUrl || null,
+      instagramAuthProvider: provider,
+      tokenExpiresAt: d.tokenExpiresAt || null,
+      tokenExpiresInSeconds: d.tokenExpiresInSeconds ?? null,
+      instagramTokenType: d.instagramTokenType || null,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    },
+    { merge: true }
+  );
+
+  return {
+    success: true,
+    account: {
+      accountKey,
+      instagramUserId: String(d.instagramUserId),
+      instagramUsername: d.instagramUsername || null,
+      instagramProfilePictureUrl: d.instagramProfilePictureUrl || null,
+      instagramAuthProvider: provider,
+      instagramAccessToken: decryptToken(d.instagramAccessToken)
+    }
+  };
+}
+
+async function removeSavedAccount(firebaseUid: string, accountKey: string) {
+  const userRef = db.collection('users').doc(firebaseUid);
+  const userDoc = await userRef.get();
+  const rawUser = userDoc.exists ? userDoc.data() || {} : {};
+  const currentProvider: 'facebook' | 'instagram' =
+    rawUser.instagramAuthProvider === 'instagram' ? 'instagram' : 'facebook';
+  const currentActiveKey =
+    rawUser.activeAccountKey ||
+    (rawUser.instagramUserId ? buildAccountKey(currentProvider, String(rawUser.instagramUserId)) : null);
+
+  await userRef.collection('connectedAccounts').doc(accountKey).delete();
+
+  if (currentActiveKey !== accountKey) {
+    return { success: true, connected: Boolean(rawUser.instagramUserId), activeAccountKey: currentActiveKey };
+  }
+
+  const remainingSnap = await userRef.collection('connectedAccounts').get();
+  const nextDoc = remainingSnap.docs.find((doc) => {
+    const d = doc.data();
+    return Boolean(d?.instagramAccessToken && d?.instagramUserId);
+  });
+
+  if (nextDoc) {
+    const nextKey = String(nextDoc.data()?.accountKey || nextDoc.id);
+    const switched = await switchActiveAccount(firebaseUid, nextKey);
+    if (switched.success) {
+      return { success: true, connected: true, activeAccountKey: nextKey };
+    }
+  }
+
+  await userRef.set(
+    {
+      activeAccountKey: null,
+      instagramAccessToken: null,
+      instagramUserId: null,
+      instagramUsername: null,
+      instagramProfilePictureUrl: null,
+      instagramAuthProvider: null,
+      tokenExpiresAt: null,
+      tokenExpiresInSeconds: null,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    },
+    { merge: true }
+  );
+
+  return { success: true, connected: false, activeAccountKey: null };
 }
 
 // automationService.ts functions
@@ -1577,28 +1764,17 @@ app.get('/api/auth/instagram/callback', async (req, res) => {
       return res.send(errorPage('NO_PAGES', 'No Facebook Pages found. You need a Page to manage Instagram automations.', APP_URL));
     }
 
-    const connectedAccount = pages.find((p: any) => p.instagram_business_account);
+    const linkedPages = pages.filter((p: any) => p.instagram_business_account?.id);
 
-    if (!connectedAccount) {
+    if (linkedPages.length === 0) {
       return res.send(errorPage('NO_INSTAGRAM_LINK', 'Your Facebook Page is not linked to an Instagram Business account.', APP_URL));
     }
 
-    const instagramUserId = connectedAccount.instagram_business_account.id;
     const firebaseUid = verifiedState.uid;
 
     if (!firebaseUid) {
       return res.send(errorPage('SESSION_ERROR', 'Session expired. Please try connecting again.', APP_URL));
     }
-
-    const profileResponse = await axios.get(`https://graph.facebook.com/v19.0/${instagramUserId}`, {
-      params: { fields: 'username,profile_picture_url' },
-      headers: { Authorization: `Bearer ${userAccessToken}` }
-    });
-
-    const instagramProfile = {
-      username: profileResponse.data.username || null,
-      profilePictureUrl: profileResponse.data.profile_picture_url || null
-    };
 
     const tokenMeta = {
       tokenExpiresInSeconds,
@@ -1608,9 +1784,39 @@ app.get('/api/auth/instagram/callback', async (req, res) => {
         : null
     };
 
-    const saved = await saveInstagramConnection(firebaseUid, userAccessToken, instagramUserId, tokenMeta, instagramProfile);
+    let savedAny = false;
+    for (let idx = 0; idx < linkedPages.length; idx++) {
+      const igId = String(linkedPages[idx].instagram_business_account.id);
+      let instagramProfile: { username: string | null; profilePictureUrl: string | null } = {
+        username: null,
+        profilePictureUrl: null
+      };
+      try {
+        const profileResponse = await axios.get(`https://graph.facebook.com/v19.0/${igId}`, {
+          params: { fields: 'username,profile_picture_url' },
+          headers: { Authorization: `Bearer ${userAccessToken}` }
+        });
+        instagramProfile = {
+          username: profileResponse.data.username || null,
+          profilePictureUrl: profileResponse.data.profile_picture_url || null
+        };
+      } catch (profErr: any) {
+        console.warn('[OAuth Callback] Failed to fetch profile for IG ID:', igId, profErr.message);
+      }
 
-    if (!saved) {
+      const ok = await saveInstagramConnection(
+        firebaseUid,
+        userAccessToken,
+        igId,
+        tokenMeta,
+        instagramProfile,
+        'facebook',
+        idx === 0
+      );
+      if (ok) savedAny = true;
+    }
+
+    if (!savedAny) {
       return res.send(errorPage('SAVE_ERROR', 'Failed to save Instagram connection.', APP_URL));
     }
 
@@ -1923,21 +2129,26 @@ app.get('/api/user/status', verifyFirebaseToken, async (req: any, res) => {
       return res.json({
         connected: false,
         isConnected: false,
-        email: userEmail
+        email: userEmail,
+        activeAccountKey: null,
+        authProvider: null,
+        accounts: []
       });
     }
 
     let isConnected = false;
     const instagramUserId = userData.instagramUserId || null;
     const instagramAccessToken = userData.instagramAccessToken || null;
+    const authProvider: 'instagram' | 'facebook' =
+      userData.instagramAuthProvider === 'instagram' ? 'instagram' : 'facebook';
     let instagramUsername = userData.instagramUsername || null;
     let instagramProfilePictureUrl = userData.instagramProfilePictureUrl || null;
 
     if (instagramUserId && instagramAccessToken) {
       try {
         const graphBase = getInstagramGraphBase(userData);
-        const validationPath = userData.instagramAuthProvider === 'instagram' ? 'me' : instagramUserId;
-        const validationFields = userData.instagramAuthProvider === 'instagram'
+        const validationPath = authProvider === 'instagram' ? 'me' : instagramUserId;
+        const validationFields = authProvider === 'instagram'
           ? 'user_id,username,profile_picture_url'
           : 'id,username,profile_picture_url';
         const validationResponse = await axios.get(`${graphBase}/${validationPath}`, {
@@ -1948,16 +2159,28 @@ app.get('/api/user/status', verifyFirebaseToken, async (req: any, res) => {
         });
 
         const returnedId = String(validationResponse.data?.user_id || validationResponse.data?.id || '');
-        if (returnedId && (returnedId === String(instagramUserId) || userData.instagramAuthProvider === 'instagram')) {
+        if (returnedId && (returnedId === String(instagramUserId) || authProvider === 'instagram')) {
           isConnected = true;
           instagramUsername = validationResponse.data.username || instagramUsername;
           instagramProfilePictureUrl = validationResponse.data.profile_picture_url || instagramProfilePictureUrl;
 
-          await saveUserData(firebaseUid, {
-            instagramUsername,
-            instagramProfilePictureUrl,
-            updatedAt: admin.firestore.FieldValue.serverTimestamp()
-          });
+          const activeKey = userData.activeAccountKey || buildAccountKey(authProvider, String(instagramUserId));
+          await Promise.all([
+            saveUserData(firebaseUid, {
+              instagramUsername,
+              instagramProfilePictureUrl,
+              activeAccountKey: activeKey,
+              updatedAt: admin.firestore.FieldValue.serverTimestamp()
+            }),
+            db.collection('users').doc(firebaseUid).collection('connectedAccounts').doc(activeKey).set(
+              {
+                instagramUsername,
+                instagramProfilePictureUrl,
+                updatedAt: admin.firestore.FieldValue.serverTimestamp()
+              },
+              { merge: true }
+            ).catch(() => {})
+          ]);
         }
       } catch (error: any) {
         console.error('[Status] Instagram token validation failed:', error.response?.data || error.message);
@@ -1965,13 +2188,18 @@ app.get('/api/user/status', verifyFirebaseToken, async (req: any, res) => {
       }
     }
 
+    const { activeAccountKey, accounts } = await listConnectedAccounts(firebaseUid);
+
     res.json({
       connected: isConnected,
       isConnected: isConnected,
       email: userData.email || userEmail,
       instagramUserId,
       instagramUsername,
-      instagramProfilePictureUrl
+      instagramProfilePictureUrl,
+      authProvider: instagramUserId ? authProvider : null,
+      activeAccountKey,
+      accounts
     });
     
   } catch (error: any) {
@@ -1980,17 +2208,133 @@ app.get('/api/user/status', verifyFirebaseToken, async (req: any, res) => {
   }
 });
 
+app.get('/api/user/accounts', verifyFirebaseToken, async (req: any, res) => {
+  try {
+    const result = await listConnectedAccounts(req.firebaseUid);
+    res.json({ success: true, ...result });
+  } catch (error: any) {
+    console.error('[Accounts] List error:', error.message);
+    res.status(500).json({ error: 'Failed to load saved accounts' });
+  }
+});
+
+app.post('/api/user/accounts/switch', verifyFirebaseToken, async (req: any, res) => {
+  const firebaseUid = req.firebaseUid;
+  const accountKey = String(req.body?.accountKey || '').trim();
+  if (!accountKey) {
+    return res.status(400).json({ error: 'accountKey is required' });
+  }
+
+  try {
+    const switched = await switchActiveAccount(firebaseUid, accountKey);
+    if (!switched.success || !switched.account) {
+      return res.status(404).json({ error: switched.error || 'Saved account not found' });
+    }
+
+    const acc = switched.account;
+    let username = acc.instagramUsername;
+    let profilePictureUrl = acc.instagramProfilePictureUrl;
+
+    try {
+      const graphBase = getInstagramGraphBase({ instagramAuthProvider: acc.instagramAuthProvider });
+      const metaPath = acc.instagramAuthProvider === 'instagram' ? 'me' : acc.instagramUserId;
+      const fields = acc.instagramAuthProvider === 'instagram'
+        ? 'user_id,username,profile_picture_url'
+        : 'id,username,profile_picture_url';
+      const metaRes = await axios.get(`${graphBase}/${metaPath}`, {
+        params: { fields, access_token: acc.instagramAccessToken }
+      });
+      username = metaRes.data?.username || username;
+      profilePictureUrl = metaRes.data?.profile_picture_url || profilePictureUrl;
+      await Promise.all([
+        saveUserData(firebaseUid, {
+          instagramUsername: username,
+          instagramProfilePictureUrl: profilePictureUrl,
+          updatedAt: admin.firestore.FieldValue.serverTimestamp()
+        }),
+        db.collection('users').doc(firebaseUid).collection('connectedAccounts').doc(accountKey).set(
+          {
+            instagramUsername: username,
+            instagramProfilePictureUrl: profilePictureUrl,
+            updatedAt: admin.firestore.FieldValue.serverTimestamp()
+          },
+          { merge: true }
+        )
+      ]);
+    } catch (err: any) {
+      console.warn('[Accounts] Profile refresh after switch failed:', err.response?.data?.error?.message || err.message);
+    }
+
+    const { activeAccountKey, accounts } = await listConnectedAccounts(firebaseUid);
+    res.json({
+      success: true,
+      connected: true,
+      activeAccountKey,
+      instagramUserId: acc.instagramUserId,
+      instagramUsername: username,
+      instagramProfilePictureUrl: profilePictureUrl,
+      authProvider: acc.instagramAuthProvider,
+      accounts
+    });
+  } catch (error: any) {
+    console.error('[Accounts] Switch error:', error.message);
+    res.status(500).json({ error: 'Failed to switch account' });
+  }
+});
+
+app.delete('/api/user/accounts/:accountKey', verifyFirebaseToken, async (req: any, res) => {
+  const firebaseUid = req.firebaseUid;
+  const accountKey = String(req.params.accountKey || '').trim();
+  if (!accountKey) {
+    return res.status(400).json({ error: 'accountKey is required' });
+  }
+
+  try {
+    const removed = await removeSavedAccount(firebaseUid, accountKey);
+    const { activeAccountKey, accounts } = await listConnectedAccounts(firebaseUid);
+    res.json({
+      success: true,
+      connected: removed.connected,
+      activeAccountKey,
+      accounts
+    });
+  } catch (error: any) {
+    console.error('[Accounts] Remove error:', error.message);
+    res.status(500).json({ error: 'Failed to remove saved account' });
+  }
+});
+
 app.post('/api/user/disconnect', verifyFirebaseToken, async (req: any, res) => {
   const firebaseUid = req.firebaseUid;
   try {
+    const userData = await getUserData(firebaseUid);
+    const provider: 'facebook' | 'instagram' =
+      userData?.instagramAuthProvider === 'instagram' ? 'instagram' : 'facebook';
+    const currentKey =
+      userData?.activeAccountKey ||
+      (userData?.instagramUserId ? buildAccountKey(provider, String(userData.instagramUserId)) : null);
+
+    if (currentKey && !req.body?.keepSaved) {
+      const result = await removeSavedAccount(firebaseUid, currentKey);
+      const { activeAccountKey, accounts } = await listConnectedAccounts(firebaseUid);
+      return res.json({
+        success: true,
+        connected: result.connected,
+        activeAccountKey,
+        accounts
+      });
+    }
+
     await saveUserData(firebaseUid, {
+      activeAccountKey: null,
       instagramAccessToken: null,
       instagramUserId: null,
       instagramUsername: null,
       instagramProfilePictureUrl: null,
+      instagramAuthProvider: null,
       updatedAt: admin.firestore.FieldValue.serverTimestamp()
     });
-    res.json({ success: true });
+    res.json({ success: true, connected: false, activeAccountKey: null });
   } catch (error: any) {
     console.error('[Disconnect] Error:', error.message);
     res.status(500).json({ error: 'Failed to disconnect Instagram account' });
@@ -3776,33 +4120,57 @@ app.get('/api/notifications', verifyFirebaseToken, async (req: any, res) => {
       if (d.instagramCommentId) repliedCommentIds.add(String(d.instagramCommentId));
 
       if (d.status === 'sent') {
-        const commentReplyPreview = notifTruncate(d.replyMessage || '', 75);
-        const dmPreview = notifTruncate(d.dmMessage || '', 75);
+        const commentReplyPreview = notifTruncate(d.replyMessage || '', 90);
+        const dmPreview = notifTruncate(d.dmMessage || '', 90);
+        const isManual = d.source === 'manual' || d.channel === 'MANUAL_COMMENT' || d.channel === 'MANUAL_DM';
         const isManualDm = d.channel === 'MANUAL_DM';
-        let detail: string;
-        if (isDm || isManualDm) {
-          detail = isManualDm
-            ? `Sent DM "${dmPreview || commentReplyPreview}"${commenter ? ` to ${commenter}` : ''}`
-            : `Sent DM "${dmPreview || commentReplyPreview}" triggered by "${d.triggerKeyword || 'rule'}"`;
-        } else if (commentReplyPreview && d.dmStatus === 'sent') {
-          detail = `Replied "${commentReplyPreview}"${commenter ? ` to ${commenter}` : ''} • DM sent${dmPreview ? `: "${dmPreview}"` : ''}`;
-        } else if (commentReplyPreview) {
-          detail = `Replied "${commentReplyPreview}"${commenter ? ` to ${commenter}` : ''}`;
-        } else if (dmPreview) {
-          detail = `Sent Private DM "${dmPreview}"${commenter ? ` to ${commenter}` : ''}`;
+        const isDmOnly = isDm || isManualDm;
+
+        if (isDmOnly) {
+          const detail = isManualDm
+            ? `Sent Private DM: "${dmPreview || commentReplyPreview}"${commenter ? ` to ${commenter}` : ''}`
+            : `Sent Private DM: "${dmPreview || commentReplyPreview}" triggered by "${d.triggerKeyword || 'rule'}"`;
+          items.push({
+            id,
+            category: 'auto_reply',
+            title: isManualDm ? 'Manual DM Sent' : 'DM Auto-Reply Sent',
+            detail,
+            actor: commenter,
+            timestamp: ts,
+            unread: isUnread(id, ts),
+            meta: { status: 'sent', keyword: d.triggerKeyword || undefined, channel: 'DM' }
+          });
         } else {
-          detail = `Replied${commenter ? ` to ${commenter}` : ''}`;
+          if (commentReplyPreview || !dmPreview) {
+            items.push({
+              id,
+              category: 'auto_reply',
+              title: isManual ? 'Manual Comment Reply' : 'Comment Auto-Reply Sent',
+              detail: commentReplyPreview
+                ? `Replied to comment: "${commentReplyPreview}"${commenter ? ` (${commenter})` : ''}`
+                : `Replied to comment${commenter ? ` (${commenter})` : ''}`,
+              actor: commenter,
+              timestamp: ts,
+              unread: isUnread(id, ts),
+              meta: { status: 'sent', keyword: d.triggerKeyword || undefined, channel: 'COMMENT' }
+            });
+          }
+          if (d.dmStatus === 'sent' || (!commentReplyPreview && dmPreview)) {
+            const dmId = `reply_dm_${doc.id}`;
+            items.push({
+              id: dmId,
+              category: 'auto_reply',
+              title: isManual ? 'Manual DM Sent' : 'DM Auto-Reply Sent',
+              detail: dmPreview
+                ? `Sent Private DM: "${dmPreview}"${commenter ? ` to ${commenter}` : ''}`
+                : `Sent Private DM${commenter ? ` to ${commenter}` : ''}`,
+              actor: commenter,
+              timestamp: ts,
+              unread: isUnread(dmId, ts),
+              meta: { status: 'sent', keyword: d.triggerKeyword || undefined, channel: 'DM' }
+            });
+          }
         }
-        items.push({
-          id,
-          category: 'auto_reply',
-          title: isDm || isManualDm ? 'DM Auto-Reply Sent' : 'Intelligent Auto-Reply',
-          detail,
-          actor: commenter,
-          timestamp: ts,
-          unread: isUnread(id, ts),
-          meta: { status: 'sent', keyword: d.triggerKeyword || undefined, channel: isDm || isManualDm ? 'DM' : 'COMMENT' }
-        });
       } else if (d.status === 'rate_limited') {
         items.push({
           id,
